@@ -591,3 +591,6 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 
 /* ---------- 保存していない変更の印 ---------- */
 #doc-title.dirty::before, .doc-tab.dirty .doc-tab-name::before { content: "● "; color: #c0392b; }
+
+/* ---------- 印刷 ---------- */
+#print-frame { position: fixed; right: 0; bottom: 0; width: 10px; height: 10px; border: 0; opacity: 0; pointer-events: none; }

@@ -1528,6 +1528,69 @@ async function save(opts) {
   }
 }
 
+/**
+ * 印刷。保存するときと同じ内容の PDF を作り、ブラウザの印刷画面に渡す。
+ * サムネイルで 2 ページ以上選んでいれば、そのページだけを印刷する。
+ * 濃さや用紙の扱いはブラウザ任せなので、提出用の印刷は「保存 → Adobe Reader で印刷」を勧める。
+ */
+let printUrl = null;
+async function printPdf() {
+  commitEditing();
+  const d = api.state.doc;
+  if (!d) return;
+  const sel = api.state.sel;
+  const order = sel.size > 1 ? api.getOrder().filter((e) => sel.has(e.id)) : api.getOrder();
+  api.setBusy(true, "印刷の準備をしています…");
+  let blob;
+  try {
+    const { bytes } = await exportPdf(order);
+    blob = new Blob([bytes], { type: "application/pdf" });
+  } catch (e) {
+    api.toast("印刷の準備ができませんでした: " + (e?.message || e), 9000);
+    return;
+  } finally {
+    api.setBusy(false);
+  }
+  if (printUrl) URL.revokeObjectURL(printUrl);
+  printUrl = URL.createObjectURL(blob);
+  const what = sel.size > 1 ? `選択中の ${order.length} ページ` : `全 ${order.length} ページ`;
+
+  // 印刷画面を出せなかったときは、印刷用の PDF を渡して利用者に開いてもらう
+  const fallback = () => {
+    download(blob, d.name.replace(/\.pdf$/i, "") + "_印刷用.pdf");
+    api.toast("このブラウザでは印刷画面を直接出せませんでした。印刷用の PDF をダウンロードしたので、開いて印刷してください。", 10000);
+  };
+  $("print-frame")?.remove();
+  const frame = document.createElement("iframe");
+  frame.id = "print-frame";
+  frame.setAttribute("aria-hidden", "true");
+  frame.tabIndex = -1;
+  let done = false;
+  const timer = setTimeout(() => {
+    if (done) return;
+    done = true;
+    fallback();
+  }, 15000);
+  frame.addEventListener("load", () => {
+    if (done) return;
+    // PDF の表示部品の準備が終わるのを少し待ってから印刷画面を出す
+    setTimeout(() => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        frame.contentWindow.focus();
+        frame.contentWindow.print();
+        api.toast(`${what}を印刷画面に渡しました。`, 5000);
+      } catch {
+        fallback();
+      }
+    }, 400);
+  });
+  frame.src = printUrl;
+  document.body.appendChild(frame);
+}
+
 function download(blob, name) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -1933,6 +1996,7 @@ export function init(a) {
   $("btn-undo").addEventListener("click", undo);
   $("btn-redo").addEventListener("click", redo);
   $("btn-save").addEventListener("click", save);
+  $("btn-print").addEventListener("click", printPdf);
   $("btn-delete").addEventListener("click", deleteSelected);
   $("prop-font").addEventListener("change", (e) => applyProp("fontId", e.target.value));
   $("prop-size").addEventListener("change", (e) => applyProp("fontSize", Number(e.target.value)));
@@ -1945,6 +2009,12 @@ export function init(a) {
     if (mod && key === "s") {
       e.preventDefault();
       save();
+      return;
+    }
+    if (mod && key === "p") {
+      // そのままだとブラウザがこの画面 (ボタンなど) を印刷してしまうので、PDF の印刷に差し替える
+      e.preventDefault();
+      printPdf();
       return;
     }
     if ($("date-dialog").open || $("font-dialog").open) return;
