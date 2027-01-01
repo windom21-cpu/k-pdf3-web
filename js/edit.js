@@ -781,7 +781,17 @@ function select(id) {
   updateBars();
 }
 
+// 「保存していない変更があるか」。最後に PDF として保存した時点の内容と比べる。
+// (書き込み自体は端末内に自動で保管しているが、PDF には「保存」するまで入らない)
+let savedSnap = null;
+function isDirty() {
+  if (!api?.state.doc) return false;
+  if (!overlays.length && !orderChanged()) return false;
+  return snapshot() !== savedSnap;
+}
+
 function updateBars() {
+  api.setDirty?.(isDirty());
   const ov = byId(selectedId);
   const kind = ov
     ? ov.type === "text"
@@ -1494,6 +1504,8 @@ async function save(opts) {
       const w = await handle.createWritable();
       await w.write(blob);
       await w.close();
+      savedSnap = snapshot();
+      updateBars();
       api.toast(`保存しました: ${handle.name}` + notes, 7000);
       // 開いている PDF 自身に上書きした場合は、読み取り元が変わるので開き直す
       let readable = true;
@@ -1505,6 +1517,8 @@ async function save(opts) {
       if (!readable) api.openFile(await handle.getFile());
     } else {
       download(blob, d.name);
+      savedSnap = snapshot();
+      updateBars();
       api.toast("書き込み済みの PDF をダウンロードしました。" + notes, 7000);
     }
   } catch (e) {
@@ -1663,7 +1677,7 @@ export function stash() {
   if (!canEdit || !api?.state.doc) return null;
   commitEditing();
   flushPersist();
-  return { overlays, order: api.getOrder(), sources: sources.slice(), undoStack, redoStack };
+  return { overlays, order: api.getOrder(), sources: sources.slice(), undoStack, redoStack, savedSnap };
 }
 
 export async function docOpened(stashed) {
@@ -1675,6 +1689,7 @@ export async function docOpened(stashed) {
   selectedId = null;
   undoStack = [];
   redoStack = [];
+  savedSnap = null;
   setTool("select");
   const gen = d.gen;
   if (stashed) {
@@ -1695,6 +1710,7 @@ export async function docOpened(stashed) {
     }
     if (ok && validOrder(stashed.order, d.srcCount)) {
       overlays = stashed.overlays.filter((o) => o.page < d.srcCount);
+      savedSnap = stashed.savedSnap;
       undoStack = stashed.undoStack;
       redoStack = stashed.redoStack;
       if (JSON.stringify(stashed.order) !== JSON.stringify(api.getOrder())) api.setOrder(stashed.order);

@@ -234,6 +234,7 @@ async function closeTab(tab) {
   if (switching) return;
   const at = tabs.indexOf(tab);
   if (at < 0) return;
+  if (tab.dirty) toast("保存していない変更は端末内に残してあります。同じ PDF を開くと、続きから再開できます。", 7000);
   if (tab !== activeTab) {
     tabs.splice(at, 1);
     renderTabs();
@@ -256,14 +257,25 @@ async function closeTab(tab) {
   }
 }
 
+/** 表示中の PDF に、保存していない変更があるか (edit.js から呼ばれる)。タブと題名に ● を付ける。 */
+function setDirty(dirty) {
+  const title = $("doc-title");
+  const was = title.classList.contains("dirty");
+  if (activeTab) activeTab.dirty = dirty;
+  if (was === dirty) return;
+  title.classList.toggle("dirty", dirty);
+  if (state.doc) document.title = `${dirty ? "● " : ""}${state.doc.name} — K-PDF3 Web`;
+  renderTabs();
+}
+
 function renderTabs() {
   const bar = $("tabbar");
   bar.hidden = tabs.length < 2;
   bar.textContent = "";
   for (const tab of tabs) {
     const el = document.createElement("div");
-    el.className = "doc-tab" + (tab === activeTab ? " active" : "");
-    el.title = tab.name;
+    el.className = "doc-tab" + (tab === activeTab ? " active" : "") + (tab.dirty ? " dirty" : "");
+    el.title = tab.name + (tab.dirty ? "(保存していない変更があります)" : "");
     const name = document.createElement("button");
     name.type = "button";
     name.className = "doc-tab-name";
@@ -388,6 +400,7 @@ function closeDoc() {
   document.title = "K-PDF3 Web";
   $("doc-title").textContent = "";
   $("doc-title").title = "";
+  $("doc-title").classList.remove("dirty");
   $("page-input").value = "";
   $("page-total").textContent = "/ 0";
 }
@@ -1540,7 +1553,7 @@ if ("launchQueue" in window) {
 
 // ---------------------------------------------------------------- 起動
 
-edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
+edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, setDirty, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
 grid.init({ state, pageW, pageH, pageId, pageKey, displayOf, goToPage, pump, toast, selectByClick });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
