@@ -30,6 +30,7 @@ const state = {
   zoom: PT_TO_CSS, // 倍率指定時の倍率。「幅」「全体」のときは現在ページの倍率を写したもの
   fitMode: "width", // "width" | "page" | "custom"
   fitCap: 1,
+  spread: false, // 見開き (2 ページを左右に並べる)。タブレットの横向きのときだけ。current は左のページ
   current: 0,
   pages: new Map(), // index -> { el, canvas, hitsEl, scale, failed }
   rendering: false,
@@ -513,12 +514,39 @@ function pageH(i) {
  */
 function pageZoom(i) {
   if (state.fitMode === "custom") return state.zoom;
+  if (state.spread) {
+    // 見開き: 左右の 2 ページを 1 組として画面に合わせる (組の 2 ページは同じ倍率)。
+    // 相手のいない最後の 1 ページは、同じ大きさの相手がいるものとして合わせる
+    const j = mate(i);
+    const w = pageW(i) + pageW(j < 0 ? i : j);
+    const h = Math.max(pageH(i), j < 0 ? 0 : pageH(j));
+    const zw = (viewer.clientWidth - 2 * PAD - GAP) / w;
+    const z = state.fitMode === "width" ? zw : Math.min(zw, (viewer.clientHeight - 2 * PAD) / h);
+    return Math.max(z, 0.01) * state.fitCap;
+  }
   const zw = (viewer.clientWidth - 2 * PAD) / pageW(i);
   const z = state.fitMode === "width" ? zw : Math.min(zw, (viewer.clientHeight - 2 * PAD) / pageH(i));
   return Math.max(z, 0.01) * state.fitCap;
 }
 function pageLeft(i) {
+  if (state.spread) {
+    const z = pageZoom(i);
+    const a = rowStart(i);
+    const b = mate(a);
+    const wa = pageW(a) * z;
+    const start = (state.doc.contentW - (wa + GAP + pageW(b < 0 ? a : b) * z)) / 2;
+    return i === a ? start : start + wa + GAP;
+  }
   return (state.doc.contentW - pageW(i) * pageZoom(i)) / 2;
+}
+/** 見開きのときの、組の左のページ / 相手のページ (いなければ -1)。見開きでなければ自分自身 / -1。 */
+function rowStart(i) {
+  return state.spread ? i & ~1 : i;
+}
+function mate(i) {
+  if (!state.spread) return -1;
+  const j = i ^ 1;
+  return j < state.doc.pageCount ? j : -1;
 }
 
 function pageAtY(y) {
@@ -555,6 +583,17 @@ function layout() {
     for (let i = 0; i < n; i++) {
       d.tops[i] = y;
       const z = pageZoom(i);
+      if (state.spread) {
+        // 見開き: 2 ページで 1 段。右のページも同じ高さ (tops) に置く
+        const j = i + 1 < n ? i + 1 : -1;
+        const h = Math.max(d.sizes[i * 2 + 1], j < 0 ? 0 : d.sizes[j * 2 + 1]);
+        const w = (d.sizes[i * 2] + d.sizes[(j < 0 ? i : j) * 2]) * z + GAP;
+        if (j >= 0) d.tops[++i] = y;
+        y += h * z + GAP;
+        sumH += h;
+        if (w > maxW) maxW = w;
+        continue;
+      }
       y += d.sizes[i * 2 + 1] * z + GAP;
       sumH += d.sizes[i * 2 + 1];
       if (d.sizes[i * 2] * z > maxW) maxW = d.sizes[i * 2] * z;
@@ -587,8 +626,9 @@ function placePage(i, p) {
 function captureAnchor(vx, vy) {
   const docX = viewer.scrollLeft + vx;
   const docY = viewer.scrollTop + vy;
-  const i = pageAtY(docY);
+  let i = pageAtY(docY); // (見開きでは、その段の右のページが返る)
   const z = pageZoom(i);
+  if (state.spread && i !== rowStart(i) && docX < pageLeft(i) - GAP / 2) i = rowStart(i); // 左のページの上だった
   return {
     i,
     fx: (docX - pageLeft(i)) / (pageW(i) * z),
@@ -638,6 +678,35 @@ function goToPage(i) {
   viewer.scrollTop = i === 0 ? 0 : d.tops[i] - PAD / 2;
   updateVisible();
 }
+
+// ---- 見開き (タブレットの横向きのとき、2 ページを左右に並べる)
+// 横向きでは見開きが既定。ボタンで 1 ページ表示に切り替えられ、その選択は覚えておく。縦向きでは常に 1 ページ。
+const landscapeQuery = matchMedia("(orientation: landscape)");
+const SPREAD_KEY = "kpdf3web.spread";
+const pageStep = () => (state.spread ? 2 : 1);
+
+function applySpread() {
+  const can = COARSE && landscapeQuery.matches;
+  const on = can && localStorage.getItem(SPREAD_KEY) !== "0";
+  const b = $("btn-spread");
+  b.hidden = !can;
+  b.classList.toggle("active", on);
+  b.setAttribute("aria-pressed", String(on));
+  b.title = on ? "見開き(2 ページ)で表示中。押すと 1 ページ表示にします" : "1 ページで表示中。押すと見開き(2 ページ)にします";
+  if (on === state.spread) return;
+  const keep = state.current;
+  state.spread = on;
+  if (!state.doc) return;
+  layout();
+  goToPage(keep); // 見ていたページ (の組) を先頭に出す
+  state.current = -1; // ページ番号とボタンの状態を付け直させる
+  updateVisible();
+}
+$("btn-spread").addEventListener("click", () => {
+  localStorage.setItem(SPREAD_KEY, state.spread ? "0" : "1");
+  applySpread();
+});
+landscapeQuery.addEventListener("change", applySpread);
 
 let resizeRaf = 0;
 function onViewerResize() {
@@ -797,19 +866,19 @@ function updateVisible() {
   const top = viewer.scrollTop;
   const vh = viewer.clientHeight;
   const over = vh * 0.75;
-  const first = pageAtY(top - over);
+  const first = rowStart(pageAtY(top - over));
   const last = pageAtY(top + vh + over);
   for (const [i, p] of state.pages) if (i < first || i > last) removePage(i, p);
   for (let i = first; i <= last; i++) if (!state.pages.has(i)) createPage(i);
 
-  const cur = pageAtY(top + vh * 0.4);
+  const cur = rowStart(pageAtY(top + vh * 0.4));
   if (cur !== state.current) {
     state.current = cur;
     if (state.fitMode !== "custom") state.zoom = pageZoom(cur);
     const input = $("page-input");
     if (document.activeElement !== input) input.value = String(cur + 1);
     $("btn-prev").disabled = cur <= 0;
-    $("btn-next").disabled = cur >= d.pageCount - 1;
+    $("btn-next").disabled = cur + pageStep() > d.pageCount - 1;
     updateThumbCurrent(true);
     updateOutlineCurrent();
     savePositionSoon();
@@ -1379,8 +1448,8 @@ $("btn-open").addEventListener("click", pickFile);
 $("btn-open-big").addEventListener("click", pickFile);
 fileInput.addEventListener("change", () => openFiles(fileInput.files));
 
-$("btn-prev").addEventListener("click", () => goToPage(state.current - 1));
-$("btn-next").addEventListener("click", () => goToPage(state.current + 1));
+$("btn-prev").addEventListener("click", () => goToPage(state.current - pageStep()));
+$("btn-next").addEventListener("click", () => goToPage(state.current + pageStep()));
 $("btn-zoom-in").addEventListener("click", () => setZoom(state.zoom * 1.25));
 $("btn-zoom-out").addEventListener("click", () => setZoom(state.zoom / 1.25));
 $("btn-fit").addEventListener("click", () => applyFit(state.fitMode === "width" ? "page" : "width"));
@@ -1568,8 +1637,8 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (key === "escape" && narrowQuery.matches) setPanelOpen(false);
-  else if (key === "arrowleft") goToPage(state.current - 1);
-  else if (key === "arrowright") goToPage(state.current + 1);
+  else if (key === "arrowleft") goToPage(state.current - pageStep());
+  else if (key === "arrowright") goToPage(state.current + pageStep());
   else if (key === "home") goToPage(0);
   else if (key === "end") goToPage(state.doc.pageCount - 1);
   else if (document.activeElement !== viewer && ["arrowup", "arrowdown", "pageup", "pagedown", " "].includes(key)) {
@@ -1691,6 +1760,7 @@ function refreshThumbOverlays() {
 
 edit.init({ refreshThumbOverlays, state, pageZoom, pageW, pageH, call, toast, setBusy, setDirty, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
 grid.init({ state, pageW, pageH, pageId, pageKey, displayOf, goToPage, pump, toast, selectByClick });
+applySpread();
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
 

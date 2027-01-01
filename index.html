@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
 <link rel="apple-touch-icon" href="icons/favicon-180.png">
-<link rel="stylesheet" href="css/app.css?v=27">
+<link rel="stylesheet" href="css/app.css?v=28">
 </head>
 <body>
 
@@ -40,6 +40,9 @@
     <button id="btn-fit" class="tb-btn tb-text" title="幅に合わせる / 全体を表示 を切り替え">幅</button>
     <button id="btn-zoom-in" class="tb-btn" title="拡大" aria-label="拡大">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12M12 6v12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <button id="btn-spread" class="tb-btn" aria-label="見開き(2 ページ表示)" aria-pressed="false" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 5h8v14h-8zM12.500 5h8v14h-8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
     </button>
   </div>
 
@@ -366,6 +369,6 @@
 <input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
 <input id="insert-input" type="file" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.gif,.bmp,.tif,.tiff,.webp" multiple hidden>
 
-<script type="module" src="js/app.js?v=27"></script>
+<script type="module" src="js/app.js?v=28"></script>
 </body>
 </html>
