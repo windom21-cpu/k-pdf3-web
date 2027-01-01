@@ -374,3 +374,44 @@ dialog p.error { color: #b3261e; }
 
 /* 縦スクロールバーの出入りで「幅に合わせる」が揺れないようにする */
 body.has-doc #viewer { overflow-y: scroll; }
+
+/* ---------- 編集 (PC のみ) ---------- */
+#edit-group, #propbar { display: none; }
+body.can-edit.has-doc #edit-group { display: flex; margin: 0 6px; padding: 0 6px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); gap: 4px; }
+body.can-edit.has-doc #propbar:not([hidden]) {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 4px 12px;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+#propbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--sub); }
+#propbar select { height: 30px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text); font: inherit; padding: 0 6px; }
+#propbar .tb-btn { height: 30px; }
+.propbar-hint { color: var(--sub); margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#btn-save.attention { background: var(--accent); border-color: var(--accent); color: #fff; }
+#btn-save.attention:hover { filter: brightness(1.08); background: var(--accent); }
+
+.ov-layer { position: absolute; inset: 0; pointer-events: none; }
+.ov { position: absolute; pointer-events: auto; cursor: move; outline: 1px dashed transparent; outline-offset: 1px; touch-action: none; }
+.ov canvas { position: static; width: 100%; height: 100%; display: block; }
+.ov:hover { outline-color: rgba(31, 95, 191, .45); }
+.ov.selected { outline: 1.5px solid var(--accent); }
+.ov-edit {
+  position: absolute;
+  pointer-events: auto;
+  margin: 0;
+  border: 0;
+  outline: 1.5px dashed var(--accent);
+  outline-offset: 1px;
+  background: rgba(255, 255, 255, .6);
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  box-sizing: border-box;
+}
+body.tool-text .page { cursor: text; }
+@media (max-width: 1100px) { .propbar-hint { display: none; } }

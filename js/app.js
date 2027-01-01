@@ -6,6 +6,8 @@
 //   - 拡大縮小 (ボタン・ピンチ・Ctrl+ホイール)
 // を受け持つ。編集機能は持たない。
 
+import * as edit from "./edit.js";
+
 const $ = (id) => document.getElementById(id);
 
 const PT_TO_CSS = 96 / 72; // 100% 表示のときの 1pt あたり CSS px
@@ -67,12 +69,12 @@ worker.onerror = (e) => {
   readyReject(new Error(e.message || "PDF エンジンを読み込めませんでした"));
 };
 
-async function call(cmd, args) {
+async function call(cmd, args, transfer) {
   await workerReady;
   return new Promise((resolve, reject) => {
     const reqId = ++reqSeq;
     pending.set(reqId, { resolve, reject });
-    worker.postMessage({ reqId, cmd, args });
+    worker.postMessage({ reqId, cmd, args }, transfer || []);
   });
 }
 
@@ -212,6 +214,7 @@ function askPassword() {
 }
 
 function closeDoc() {
+  edit.docClosed();
   for (const [i, p] of state.pages) removePage(i, p);
   state.doc = null;
   state.current = 0;
@@ -242,6 +245,7 @@ function initDoc(file, info, opts) {
   }
   state.doc = {
     name: file.name || "PDF",
+    file,
     posKey: hashKey(`${file.name}|${file.size}|${file.lastModified || 0}`),
     gen: info.gen,
     pageCount: n,
@@ -280,6 +284,7 @@ function initDoc(file, info, opts) {
   updateVisible();
   layoutThumbs();
   viewer.focus({ preventScroll: true });
+  edit.docOpened();
 }
 
 // ---------------------------------------------------------------- 配置
@@ -364,6 +369,7 @@ function placePage(i, p) {
   s.top = state.doc.tops[i] + "px";
   s.width = pageW(i) * z + "px";
   s.height = pageH(i) * z + "px";
+  edit.pagePlaced(i, p);
 }
 
 /** 画面上の点 (viewer 左上からの vx, vy) が指している文書内の位置を覚える。 */
@@ -474,6 +480,7 @@ function createPage(i) {
   placePage(i, p);
   renderHits(i, p);
   content.appendChild(el);
+  edit.pageCreated(i, p);
 }
 
 function removePage(i, p) {
@@ -1176,7 +1183,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || $("password-dialog").open) return;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || $("password-dialog").open) return;
   if (key === "escape" && narrowQuery.matches) setPanelOpen(false);
   else if (key === "arrowleft") goToPage(state.current - 1);
   else if (key === "arrowright") goToPage(state.current + 1);
@@ -1221,6 +1228,7 @@ if ("launchQueue" in window) {
 
 // ---------------------------------------------------------------- 起動
 
+edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
 
@@ -1243,7 +1251,7 @@ workerReady.catch((e) => toast("PDF エンジンを読み込めませんでし�
           const name = decodeURIComponent(url.pathname.split("/").pop() || "PDF");
           const page = parseInt(q.get("page") || "", 10);
           const tab = q.get("tab");
-          await openFile(new File([blob], name, { type: "application/pdf" }), {
+          await openFile(new File([blob], name, { type: "application/pdf", lastModified: 0 }), {
             page: Number.isFinite(page) ? page - 1 : undefined,
             tab,
           });

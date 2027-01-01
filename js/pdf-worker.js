@@ -60,6 +60,8 @@ class BlobStreamHandle {
 }
 
 let doc = null;
+let currentFile = null; // 保存時に、表示用とは別にもう一度開くため
+let currentPassword = null;
 let docGeneration = 0; // 文書を開き直すたびに増やし、古い分割処理を止める
 let searchToken = 0;
 
@@ -194,6 +196,92 @@ function renderPage(index, scale) {
   }
 }
 
+const num = (v) => {
+  const s = v.toFixed(5);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+};
+
+/**
+ * 書き込み (PNG 画像) を各ページに焼き込んだ PDF を作る。
+ * 表示中の文書は変えず、同じファイルを別に開いて加工する。
+ *
+ * items: [{ page, x, y, w, h, png }] — 座標は表示どおりのページ左上原点の pt。
+ */
+function exportWithOverlays(items) {
+  const stream = new mupdf.Stream(new BlobStreamHandle(currentFile));
+  const out = mupdf.Document.openDocument(stream, "application/pdf");
+  try {
+    if (out.needsPassword() && !out.authenticatePassword(currentPassword || "")) {
+      throw new Error("パスワードを確認できませんでした");
+    }
+    const pdf = out.asPDF();
+    if (!pdf) throw new Error("PDF ではないため保存できません");
+
+    const byPage = new Map();
+    for (const it of items) {
+      if (!byPage.has(it.page)) byPage.set(it.page, []);
+      byPage.get(it.page).push(it);
+    }
+
+    let serial = 0;
+    for (const [pageIndex, list] of byPage) {
+      const page = pdf.loadPage(pageIndex);
+      try {
+        const bounds = page.getBounds();
+        // 表示座標 (左上原点・回転後) → PDF 本来の座標 への変換
+        const inv = mupdf.Matrix.invert(page.getTransform());
+        const pageObj = page.getObject();
+
+        // Resources は親から継承されていたり他ページと共有されていたりするので、
+        // このページ用に写しを作ってから画像を登録する。
+        const res = pdf.newDictionary();
+        const oldRes = pageObj.getInheritable("Resources");
+        if (oldRes.isDictionary()) oldRes.forEach((v, k) => res.put(k, v));
+        const xobj = pdf.newDictionary();
+        const oldX = res.get("XObject");
+        if (oldX.isDictionary()) oldX.forEach((v, k) => xobj.put(k, v));
+        res.put("XObject", xobj);
+        pageObj.put("Resources", res);
+
+        let ops = "Q\n";
+        for (const it of list) {
+          const image = new mupdf.Image(new Uint8Array(it.png));
+          const ref = pdf.addImage(image);
+          image.destroy();
+          const name = `KpW${++serial}`;
+          xobj.put(name, ref);
+          const x = it.x + bounds[0];
+          const y = it.y + bounds[1];
+          // 画像の単位正方形 (左下原点) を、表示座標の矩形に置く
+          const m = mupdf.Matrix.concat([it.w, 0, 0, -it.h, x, y + it.h], inv);
+          ops += `q ${m.map(num).join(" ")} cm /${name} Do Q\n`;
+        }
+
+        // 元の内容を q ... Q で包み、元の描画状態に影響されない位置へ書き足す
+        const contents = pdf.newArray();
+        contents.push(pdf.addStream("q\n", pdf.newDictionary()));
+        const old = pageObj.get("Contents");
+        if (old.isArray()) old.forEach((v) => contents.push(v));
+        else if (!old.isNull()) contents.push(old);
+        contents.push(pdf.addStream(ops, pdf.newDictionary()));
+        pageObj.put("Contents", contents);
+      } finally {
+        page.destroy();
+      }
+    }
+
+    // 書き足した画像を圧縮する (指定しないと無圧縮のまま入り、数 MB 単位で膨らむ)
+    const buf = pdf.saveToBuffer("compress=yes");
+    try {
+      return new Uint8Array(buf.asUint8Array()); // wasm ヒープからコピー
+    } finally {
+      buf.destroy();
+    }
+  } finally {
+    out.destroy();
+  }
+}
+
 function runSearch(id, query) {
   const token = ++searchToken;
   const gen = docGeneration;
@@ -243,6 +331,8 @@ function runSearch(id, query) {
 const handlers = {
   open({ file }) {
     closeDoc();
+    currentFile = file;
+    currentPassword = null;
     const stream = new mupdf.Stream(new BlobStreamHandle(file));
     doc = mupdf.Document.openDocument(stream, "application/pdf");
     if (doc.needsPassword()) return { needsPassword: true };
@@ -253,6 +343,7 @@ const handlers = {
   password({ password }) {
     if (!doc) throw new Error("文書が開かれていません");
     if (!doc.authenticatePassword(password)) return { ok: false };
+    currentPassword = password;
     const info = describeDoc();
     streamPageSizes();
     return { ok: true, gen: docGeneration, ...info };
@@ -265,6 +356,11 @@ const handlers = {
     if (!doc) throw new Error("文書が開かれていません");
     const r = renderPage(page, scale);
     return { result: { page, scale, width: r.width, height: r.height, pixels: r.pixels }, transfer: [r.pixels.buffer] };
+  },
+  export({ items }) {
+    if (!doc || !currentFile) throw new Error("文書が開かれていません");
+    const bytes = exportWithOverlays(items);
+    return { result: { bytes }, transfer: [bytes.buffer] };
   },
   search({ id, query }) {
     if (!doc) throw new Error("文書が開かれていません");

@@ -43,10 +43,45 @@
     </button>
   </div>
 
+  <div class="tb-group" id="edit-group">
+    <button id="btn-text" class="tb-btn tb-text" title="文字を入れる(ページ上の入れたい場所をクリック)">文字</button>
+    <button id="btn-undo" class="tb-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7L5 11l4 4M5 11h9a5 5 0 0 1 0 10h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="btn-redo" class="tb-btn" title="やり直す (Ctrl+Y)" aria-label="やり直す" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7l4 4-4 4M19 11h-9a5 5 0 0 0 0 10h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="btn-save" class="tb-btn tb-text" title="書き込みを入れた PDF を保存 (Ctrl+S)">保存</button>
+  </div>
+
   <button id="btn-search" class="tb-btn" title="検索 (Ctrl+F)" aria-label="検索">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 16l4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
   </button>
 </header>
+
+<div id="propbar" hidden>
+  <label>書体
+    <select id="prop-font">
+      <option value="mincho">明朝</option>
+      <option value="gothic">ゴシック</option>
+    </select>
+  </label>
+  <label>大きさ
+    <select id="prop-size">
+      <option>8</option><option>9</option><option>10</option><option>10.5</option><option>11</option><option selected>12</option>
+      <option>14</option><option>16</option><option>18</option><option>24</option><option>36</option>
+    </select>
+  </label>
+  <label>色
+    <select id="prop-color">
+      <option value="black">黒</option>
+      <option value="red">赤</option>
+      <option value="blue">青</option>
+    </select>
+  </label>
+  <button id="btn-delete" class="tb-btn tb-text" disabled>削除</button>
+  <span class="propbar-hint">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
+</div>
 
 <div id="body">
   <div id="backdrop" hidden></div>
