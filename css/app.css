@@ -477,6 +477,7 @@ body.tool-text .page { cursor: text; }
 #stamp-ghost canvas { display: block; }
 body.tool-stamp .page { cursor: crosshair; }
 body.tool-stamp .ov { pointer-events: none; }
+body.tool-stamp .ov.selected { pointer-events: auto; }
 .ov-handle {
   position: absolute; right: -6px; bottom: -6px;
   width: 11px; height: 11px;

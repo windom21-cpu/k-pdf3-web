@@ -533,9 +533,11 @@ function placeStampAt(page, x, y) {
     h: s.h,
     props: { ...s.props },
   };
+  // 押した直後のスタンプを選択状態にする。スタンプを続けて押せる状態のまま、
+  // いま押したものの移動や大きさ・幅の変更ができる。
   mutate(() => {
     overlays.push(ov);
-    selectedId = null;
+    selectedId = ov.id;
   });
 }
 
@@ -560,7 +562,8 @@ function moveGhost(e) {
   const ghost = $("stamp-ghost");
   if (tool !== "stamp" || !stampSpec) return;
   const over = e.target.closest && e.target.closest(".page");
-  if (!over) {
+  // 直前に押したスタンプの上では見本を消す (そこでは移動・大きさ変更になる)
+  if (!over || drag || e.target.closest(".ov.selected")) {
     ghost.hidden = true;
     return;
   }
@@ -729,7 +732,8 @@ function onPointerDown(e) {
   if (e.target.closest(".ov-edit")) return;
   const pageEl = e.target.closest(".page");
 
-  if (tool === "stamp" && stampSpec) {
+  const onSelected = e.target.closest(".ov.selected");
+  if (tool === "stamp" && stampSpec && !onSelected) {
     if (!pageEl) return;
     e.preventDefault();
     const i = Number(pageEl.dataset.page);
@@ -825,6 +829,13 @@ function onPointerUp(e) {
       d.ov.h = d.h0 * d.k;
       if (d.ov.props.kind === "text-frame") d.ov.props.fontSize *= d.k;
     });
+    // スタンプを続けて押している途中なら、次に押す分も同じ大きさ・幅にする
+    const sp = stampSpec?.props;
+    const op = d.ov.props;
+    if (tool === "stamp" && sp && sp.kind === op.kind && sp.text === op.text && sp.assetId === op.assetId) {
+      stampSpec = { w: d.ov.w, h: d.ov.h, props: { ...sp, ...(op.fontSize ? { fontSize: op.fontSize } : {}) } };
+      drawGhost();
+    }
     if (d.ov.props.kind === "image") {
       // 次に同じ画像を押すときも、この大きさで出す
       const a = assets.get(d.ov.props.assetId);
