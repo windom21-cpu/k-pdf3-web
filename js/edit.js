@@ -30,8 +30,8 @@ const COLORS = { black: "#000000", red: "#cc0000", blue: "#0033cc" };
 
 // 組み込みのスタンプ。日付は押した時点の日付になる。
 const STAMP_TEMPLATES = [
-  { id: "date-numeric", label: "日付(短)", frame: "rect", fontSize: 13, w: 90, h: 40, text: () => dateText("numeric") },
-  { id: "date-kanji", label: "日付(令和)", frame: "rect", fontSize: 13, w: 130, h: 40, text: () => dateText("kanji") },
+  { id: "date-numeric", label: "日付(短)", frame: "rect", font: "hanko", fontSize: 13, w: 90, h: 40, text: () => dateText("numeric") },
+  { id: "date-kanji", label: "日付(令和)", frame: "rect", font: "hanko", fontSize: 13, w: 130, h: 40, text: () => dateText("kanji") },
   { id: "utsushi", label: "写", frame: "rect", fontSize: 20, text: () => "写" },
   { id: "fukuhon", label: "副本", frame: "rect", fontSize: 20, text: () => "副本" },
   { id: "seihon", label: "正本", frame: "rect", fontSize: 20, text: () => "正本" },
@@ -94,8 +94,8 @@ function presetSpec(p) {
   const spacing = p.kind === "date" ? DATE_FORMATS.find((f) => f.id === p.format)?.spacing : undefined;
   const size = spacing
     ? { w: p.fontSize * (spacing === 3 ? 7 : 4.6), h: p.fontSize * 2.2 }
-    : stampTextSize(text, p.fontSize);
-  const props = { kind: "text-frame", text, fontSize: p.fontSize, color: p.color, frame: p.frame };
+    : stampTextSize(text, p.fontSize, p.font || "gothic");
+  const props = { kind: "text-frame", text, fontSize: p.fontSize, color: p.color, frame: p.frame, font: p.font || "gothic" };
   if (spacing) props.spacing = spacing;
   return { ...size, props };
 }
@@ -110,7 +110,7 @@ let stampSpec = null; // これから押すスタンプ { w, h, props }
 let undoStack = [];
 let redoStack = [];
 const defaults = { fontId: "mincho", fontSize: 12, color: "black" };
-const stampDefaults = { color: "red", frame: "rect" };
+const stampDefaults = { color: "red", frame: "rect", font: "gothic" };
 const measureCtx = document.createElement("canvas").getContext("2d");
 
 export const canEdit = !matchMedia("(pointer: coarse)").matches;
@@ -120,7 +120,54 @@ export const canEdit = !matchMedia("(pointer: coarse)").matches;
 function fontCss(props, px) {
   return `${px}px ${FONTS[props.fontId] || FONTS.mincho}`;
 }
-const stampFont = (px) => `bold ${px}px ${FONTS.gothic}`;
+// スタンプの書体。
+//   hanko : 半角の数字・記号は日付印用の数字書体 (アプリ版と同じ CrashNumberingSerif)、それ以外は明朝
+//   mincho / gothic : 全部その書体
+const STAMP_FONT_LABELS = { hanko: "日付印の数字+明朝", mincho: "明朝", gothic: "ゴシック" };
+function stampFont(font, px, half) {
+  if (font === "hanko") return `bold ${px}px ${half ? '"CrashNumberingSerif", ' : ""}${FONTS.mincho}`;
+  return `bold ${px}px ${font === "mincho" ? FONTS.mincho : FONTS.gothic}`;
+}
+
+/** 半角と全角で書体を切り替えながら、1 行分の文字を測る。 */
+function stampRuns(ctx, text, font, px) {
+  const runs = [];
+  let total = 0;
+  let asc = 0;
+  let desc = 0;
+  let cur = "";
+  let curHalf = null;
+  const flush = () => {
+    if (!cur) return;
+    const f = stampFont(font, px, curHalf);
+    ctx.font = f;
+    const m = ctx.measureText(cur);
+    runs.push({ text: cur, font: f, w: m.width });
+    total += m.width;
+    asc = Math.max(asc, m.actualBoundingBoxAscent ?? px * 0.8);
+    desc = Math.max(desc, m.actualBoundingBoxDescent ?? 0);
+    cur = "";
+  };
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    const half = code >= 0x20 && code <= 0x7e;
+    if (half !== curHalf) flush();
+    curHalf = half;
+    cur += ch;
+  }
+  flush();
+  return { runs, total, asc, desc };
+}
+
+function drawRuns(ctx, r, cx, y) {
+  let x = cx - r.total / 2;
+  ctx.textAlign = "left";
+  for (const run of r.runs) {
+    ctx.font = run.font;
+    ctx.fillText(run.text, x, y);
+    x += run.w;
+  }
+}
 
 function measure(ov) {
   if (ov.type !== "text") return;
@@ -134,9 +181,8 @@ function measure(ov) {
 }
 
 /** 文字スタンプの大きさ (幅は文字数に合わせる)。 */
-function stampTextSize(text, fontSize) {
-  measureCtx.font = stampFont(100);
-  const tw = (measureCtx.measureText(text).width / 100) * fontSize;
+function stampTextSize(text, fontSize, font) {
+  const tw = (stampRuns(measureCtx, text, font, 100).total / 100) * fontSize;
   return { w: Math.max(fontSize * 2.4, tw + fontSize * 1.4), h: fontSize * 2.2 };
 }
 
@@ -168,22 +214,18 @@ function drawTextStamp(ctx, ov) {
     ctx.ellipse(ov.w / 2, ov.h / 2, (ov.w - lw) / 2, (ov.h - lw) / 2, 0, 0, Math.PI * 2);
     ctx.stroke();
   }
-  ctx.font = stampFont(p.fontSize);
-  ctx.textAlign = "center";
   ctx.textBaseline = "alphabetic";
-  const m = ctx.measureText(p.text);
+  const font = p.font || "gothic"; // 書体の指定がない古い書き込みはゴシック
   // 文字の実際の高さの中央を枠の中央に合わせる
-  const asc = m.actualBoundingBoxAscent ?? p.fontSize * 0.8;
-  const desc = m.actualBoundingBoxDescent ?? 0;
-  const y = ov.h / 2 + (asc - desc) / 2;
+  const whole = stampRuns(ctx, p.text, font, p.fontSize);
+  const y = ov.h / 2 + (whole.asc - whole.desc) / 2;
   if (p.spacing) {
     // 数字を枠の幅に等間隔で置く (幅を変えると字間が変わる)
     const tokens = p.text.split(" ");
-    tokens.forEach((t, i) => ctx.fillText(t, (ov.w * (i + 0.5)) / tokens.length, y));
+    tokens.forEach((t, i) => drawRuns(ctx, stampRuns(ctx, t, font, p.fontSize), (ov.w * (i + 0.5)) / tokens.length, y));
   } else {
-    ctx.fillText(p.text, ov.w / 2, y);
+    drawRuns(ctx, whole, ov.w / 2, y);
   }
-  ctx.textAlign = "left";
 }
 
 /** ctx は pt 単位、原点は overlay の左上。 */
@@ -504,8 +546,9 @@ function createTextAt(page, x, y) {
 
 function textStampSpec(tmpl, text) {
   const fontSize = tmpl.fontSize;
-  const size = tmpl.w ? { w: tmpl.w, h: tmpl.h } : stampTextSize(text, fontSize);
-  return { ...size, props: { kind: "text-frame", text, fontSize, color: stampDefaults.color, frame: tmpl.frame ?? stampDefaults.frame } };
+  const font = tmpl.font ?? stampDefaults.font;
+  const size = tmpl.w ? { w: tmpl.w, h: tmpl.h } : stampTextSize(text, fontSize, font);
+  return { ...size, props: { kind: "text-frame", text, fontSize, color: stampDefaults.color, frame: tmpl.frame ?? stampDefaults.frame, font } };
 }
 
 function imageStampSpec(a) {
@@ -611,6 +654,7 @@ async function openStampPop() {
   await loadAssets();
   $("stamp-color").value = stampDefaults.color;
   $("stamp-frame").value = stampDefaults.frame;
+  $("stamp-font").value = stampDefaults.font;
   const list = $("stamp-list");
   list.textContent = "";
   for (const t of STAMP_TEMPLATES) {
@@ -687,6 +731,7 @@ function updateBars() {
     $("prop-size").value = String(src.fontSize);
   }
   if (kind === "text" || kind === "stamp") $("prop-color").value = src.color;
+  if (kind === "stamp") $("prop-stampfont").value = src.font || "gothic";
   $("btn-delete").disabled = !ov;
   $("btn-undo").disabled = !undoStack.length;
   $("btn-redo").disabled = !redoStack.length;
@@ -695,7 +740,7 @@ function updateBars() {
 
 function applyProp(key, value) {
   const ov = byId(selectedId);
-  if (!ov || ov.type === "text") defaults[key] = value;
+  if ((!ov || ov.type === "text") && key !== "font") defaults[key] = value;
   if (!ov) return;
   if (editing && editing.ov === ov) {
     ov.props[key] = value;
@@ -704,7 +749,7 @@ function applyProp(key, value) {
     editing.textarea.focus();
     return;
   }
-  if (ov.type === "stamp" && (ov.props.kind !== "text-frame" || key !== "color")) return;
+  if (ov.type === "stamp" && (ov.props.kind !== "text-frame" || (key !== "color" && key !== "font"))) return;
   mutate(() => {
     ov.props[key] = value;
     measure(ov);
@@ -1028,12 +1073,22 @@ export function init(a) {
   $("stamp-frame").addEventListener("change", (e) => {
     stampDefaults.frame = e.target.value;
   });
+  $("stamp-font").addEventListener("change", (e) => {
+    stampDefaults.font = e.target.value;
+  });
+  for (const id of ["stamp-font", "date-font", "prop-stampfont"]) {
+    for (const [value, label] of Object.entries(STAMP_FONT_LABELS)) $(id).add(new Option(label, value));
+  }
+  $("date-font").value = "hanko";
+  $("prop-stampfont").addEventListener("change", (e) => applyProp("font", e.target.value));
+  // 日付印用の数字書体は読み込みに少し時間がかかるので、読み込めたら描き直す
+  document.fonts?.load('bold 20px "CrashNumberingSerif"', "0123456789").then(() => refreshAll()).catch(() => {});
   $("stamp-custom-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const text = $("stamp-custom").value.trim();
     if (!text) return;
     if ($("stamp-custom-keep").checked) {
-      const preset = { id: crypto.randomUUID(), kind: "text", label: text, text, fontSize: 20, color: stampDefaults.color, frame: stampDefaults.frame };
+      const preset = { id: crypto.randomUUID(), kind: "text", label: text, text, fontSize: 20, color: stampDefaults.color, frame: stampDefaults.frame, font: stampDefaults.font };
       savePresets([...loadPresets(), preset]);
     }
     armStamp(textStampSpec({ fontSize: 20, frame: stampDefaults.frame }, text));
@@ -1047,6 +1102,7 @@ export function init(a) {
     fontSize: Math.min(72, Math.max(6, Number($("date-size").value) || 14)),
     color: $("date-color").value,
     frame: $("date-frame").value,
+    font: $("date-font").value,
   });
   const drawDatePreview = () => {
     const spec = presetSpec(readDateForm());

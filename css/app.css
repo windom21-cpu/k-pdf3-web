@@ -501,3 +501,12 @@ body.tool-stamp .ov.selected { pointer-events: auto; }
 #propbar { min-height: 39px; }
 #propbar[data-kind="idle"] label, #propbar[data-kind="idle"] #btn-delete { display: none; }
 #propbar[data-kind="idle"] .hint-idle { display: block; margin-left: 0; }
+
+/* 日付印用の数字書体 (アプリ版 K-PDF3 と同じもの。vendor/fonts/CrashNumbering-LICENSE.txt) */
+@font-face {
+  font-family: "CrashNumberingSerif";
+  src: url("../vendor/fonts/CrashNumberingSerif.ttf") format("truetype");
+  font-display: block;
+}
+#propbar .for-stamp { display: none; }
+#propbar[data-kind="stamp"] .for-stamp { display: inline-flex; }

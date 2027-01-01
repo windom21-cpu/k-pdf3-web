@@ -4,7 +4,7 @@
 //   - mupdf (約 10MB、版ごとに不変): 保存分を優先する
 // 利用者が開いた PDF は保存しない。
 
-const SHELL_CACHE = "kpdf3web-shell-v5";
+const SHELL_CACHE = "kpdf3web-shell-v6";
 const VENDOR_CACHE = "kpdf3web-mupdf-1.27.0";
 const SHELL = [
   "./",
@@ -14,6 +14,7 @@ const SHELL = [
   "js/edit.js",
   "js/pdf-worker.js",
   "manifest.webmanifest",
+  "vendor/fonts/CrashNumberingSerif.ttf",
   "icons/favicon-32.png",
   "icons/favicon-180.png",
   "icons/favicon-192.png",

@@ -80,6 +80,9 @@
       <option value="blue">青</option>
     </select>
   </label>
+  <label class="for-stamp">書体
+    <select id="prop-stampfont"></select>
+  </label>
   <button id="btn-delete" class="tb-btn tb-text" disabled>削除</button>
   <span class="propbar-hint hint-idle">「文字」「スタンプ」で書き込み / 書き込んだものはクリックで選択</span>
   <span class="propbar-hint hint-text">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
@@ -158,6 +161,9 @@
         <option value="none">なし</option>
       </select>
     </label>
+    <label>書体
+      <select id="stamp-font"></select>
+    </label>
     <form id="stamp-custom-form">
       <input id="stamp-custom" type="text" placeholder="好きな文字(例: 秘)" autocomplete="off">
       <button type="submit" class="tb-btn tb-text">作る</button>
@@ -197,6 +203,9 @@
       <label>文字の大きさ <input id="date-size" type="number" value="14" min="6" max="72" step="0.5"></label>
       <label>色
         <select id="date-color"><option value="red">朱</option><option value="black">黒</option><option value="blue">青</option></select>
+      </label>
+      <label>書体
+        <select id="date-font"></select>
       </label>
       <label>枠
         <select id="date-frame"><option value="rect">四角</option><option value="circle">丸</option><option value="none">なし</option></select>

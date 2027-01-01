@@ -43,6 +43,7 @@
 | `js/pdf-worker.js` | mupdf を呼ぶ Worker(描画、検索、保存用 PDF の組み立て) |
 | `sw.js` / `manifest.webmanifest` | オフライン起動、アプリとしてのインストール |
 | `vendor/mupdf/` | mupdf 1.27.0 の配布物(npm パッケージ `mupdf` の `dist/` そのまま) |
+| `vendor/fonts/` | 日付印用の数字書体 CrashNumberingSerif(Freeware。アプリ版と同じもの) |
 
 ## 手元で動かす
 
