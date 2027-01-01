@@ -142,33 +142,179 @@ function savePositionSoon() {
 
 // ---------------------------------------------------------------- 開く
 
-async function openFile(file, opts = {}) {
-  if (!file) return;
-  if (file.type !== "application/pdf" && !/\.pdf$/i.test(file.name || "")) {
-    toast("PDF ファイルを選んでください。");
+// タブ。開いた PDF を 1 つずつタブとして並べ、切り替えて使う。
+// 実際に読み込んでいるのは表示中の 1 つだけ (数を開いてもメモリは増えない)。
+// 切り替えるときは、表示位置・書き込み・ページの並び・元に戻す履歴をタブに控えておき、
+// 戻ってきたときにそこから再開する。
+const tabs = []; // { id, file, name, key, password, view, stash }
+let activeTab = null;
+let tabSeq = 0;
+let switching = false;
+
+const isPdf = (f) => f && (f.type === "application/pdf" || /\.pdf$/i.test(f.name || ""));
+const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified || 0}`;
+
+/** PDF を開く。複数渡されたら、それぞれを別のタブにして最初の 1 つを表示する。 */
+async function openFiles(files, opts = {}) {
+  const list = [...(files || [])];
+  const pdfs = list.filter(isPdf);
+  if (!pdfs.length) {
+    if (list.length) toast("PDF ファイルを選んでください。");
     return;
   }
+  if (pdfs.length < list.length) toast(`PDF ではないファイル ${list.length - pdfs.length} 個は開きませんでした。`);
+  let first = null;
+  for (const file of pdfs) {
+    let tab = tabs.find((t) => t.key === fileKey(file)); // 同じ PDF が既にあれば、そのタブを使う
+    if (!tab) {
+      tab = { id: ++tabSeq, file, name: file.name || "PDF", key: fileKey(file), password: null, view: null, stash: null };
+      tabs.push(tab);
+    }
+    first ??= tab;
+  }
+  renderTabs();
+  await activateTab(first, opts);
+}
+const openFile = (file, opts) => openFiles(file ? [file] : [], opts);
+
+/** 表示中の PDF の中身が入れ替わった (元のファイルに上書き保存した) とき、同じタブで開き直す。 */
+async function reopenActive(file) {
+  const tab = activeTab;
+  if (!tab) return openFile(file);
+  tab.file = file;
+  tab.name = file.name || tab.name;
+  tab.key = fileKey(file);
+  tab.stash = null;
+  tab.view = state.doc ? { page: state.current, fitMode: state.fitMode, zoom: state.zoom } : tab.view;
+  activeTab = null;
+  await activateTab(tab);
+}
+
+/** いまのタブを離れる前に、続きから再開するための内容を控える。 */
+function leaveTab() {
+  if (!activeTab || !state.doc) return;
+  activeTab.view = { page: state.current, fitMode: state.fitMode, zoom: state.zoom };
+  activeTab.stash = edit.stash();
+}
+
+async function activateTab(tab, opts = {}) {
+  if (!tab || switching) return;
+  if (tab === activeTab && state.doc) return;
+  switching = true;
+  try {
+    leaveTab();
+    activeTab = tab;
+    renderTabs();
+    const ok = await loadTab(tab, opts);
+    if (!ok) {
+      // 開けなかった (壊れている、パスワードを入れなかった): タブを消して、残りがあればそちらを表示
+      const at = tabs.indexOf(tab);
+      if (at >= 0) tabs.splice(at, 1);
+      activeTab = null;
+      const next = tabs[Math.min(at, tabs.length - 1)];
+      renderTabs();
+      if (next) await loadTabOrDrop(next);
+    }
+  } finally {
+    switching = false;
+    renderTabs();
+  }
+}
+
+async function loadTabOrDrop(tab) {
+  for (let t = tab; t; t = tabs[0]) {
+    activeTab = t;
+    if (await loadTab(t, {})) return;
+    tabs.splice(tabs.indexOf(t), 1);
+    activeTab = null;
+  }
+}
+
+async function closeTab(tab) {
+  if (switching) return;
+  const at = tabs.indexOf(tab);
+  if (at < 0) return;
+  if (tab !== activeTab) {
+    tabs.splice(at, 1);
+    renderTabs();
+    return;
+  }
+  switching = true;
+  try {
+    edit.stash(); // 書き込みの端末内への保管を済ませる
+    tabs.splice(at, 1);
+    activeTab = null;
+    const next = tabs[Math.min(at, tabs.length - 1)];
+    if (next) await loadTabOrDrop(next);
+    if (!activeTab) {
+      closeDoc();
+      await call("close").catch(() => {});
+    }
+  } finally {
+    switching = false;
+    renderTabs();
+  }
+}
+
+function renderTabs() {
+  const bar = $("tabbar");
+  bar.hidden = tabs.length < 2;
+  bar.textContent = "";
+  for (const tab of tabs) {
+    const el = document.createElement("div");
+    el.className = "doc-tab" + (tab === activeTab ? " active" : "");
+    el.title = tab.name;
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "doc-tab-name";
+    name.textContent = tab.name.replace(/\.pdf$/i, "");
+    name.addEventListener("click", () => activateTab(tab));
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "doc-tab-close";
+    close.textContent = "×";
+    close.title = "このタブを閉じる";
+    close.setAttribute("aria-label", `${tab.name} を閉じる`);
+    close.addEventListener("click", () => closeTab(tab));
+    el.append(name, close);
+    bar.appendChild(el);
+    if (tab === activeTab) requestAnimationFrame(() => el.scrollIntoView({ block: "nearest", inline: "nearest" }));
+  }
+}
+
+/** タブの PDF を実際に読み込んで表示する。開けたら true。 */
+async function loadTab(tab, opts) {
+  const file = tab.file;
   setBusy(true, "開いています…");
   try {
     closeDoc();
     let info = await call("open", { file });
     if (info.needsPassword) {
-      setBusy(false);
-      info = await askPassword();
-      if (!info) {
-        await call("close");
-        return;
+      // 一度入力したパスワードは、タブを開いている間は覚えておく
+      let r = tab.password != null ? await call("password", { password: tab.password }) : null;
+      if (!r?.ok) {
+        setBusy(false);
+        r = await askPassword();
+        if (!r) {
+          await call("close");
+          return false;
+        }
+        tab.password = r.password;
       }
+      info = r;
     }
     if (!info.pageCount) {
       await call("close");
       toast("この PDF にはページがありません。");
-      return;
+      return false;
     }
-    initDoc(file, info, opts);
+    initDoc(file, info, { ...opts, view: tab.view, stash: tab.stash });
+    tab.stash = null;
+    return true;
   } catch (e) {
     closeDoc();
-    toast("この PDF を開けませんでした: " + (e?.message || e));
+    toast(`「${tab.name}」を開けませんでした: ` + (e?.message || e));
+    return false;
   } finally {
     setBusy(false);
   }
@@ -199,7 +345,7 @@ function askPassword() {
       e.preventDefault();
       try {
         const r = await call("password", { password: input.value });
-        if (r.ok) return finish(r);
+        if (r.ok) return finish({ ...r, password: input.value });
         msg.textContent = "パスワードが違います。もう一度入力してください。";
         msg.classList.add("error");
         input.select();
@@ -240,6 +386,10 @@ function closeDoc() {
   content.style.width = content.style.height = "";
   document.body.classList.remove("has-doc");
   document.title = "K-PDF3 Web";
+  $("doc-title").textContent = "";
+  $("doc-title").title = "";
+  $("page-input").value = "";
+  $("page-total").textContent = "/ 0";
 }
 
 function initDoc(file, info, opts) {
@@ -280,12 +430,14 @@ function initDoc(file, info, opts) {
     setTab("outline");
   }
 
-  state.fitMode = "width";
+  state.fitMode = opts.view?.fitMode || "width";
+  if (state.fitMode === "custom" && opts.view.zoom > 0) state.zoom = opts.view.zoom;
   state.current = 0;
   layout();
 
   let start = 0;
   if (Number.isInteger(opts.page)) start = opts.page;
+  else if (opts.view) start = opts.view.page; // タブに戻ってきた
   else {
     const saved = loadPositions()[state.doc.posKey];
     if (saved) start = saved[0];
@@ -299,7 +451,7 @@ function initDoc(file, info, opts) {
   layoutThumbs();
   viewer.focus({ preventScroll: true });
   grid.docOpened();
-  edit.docOpened();
+  edit.docOpened(opts.stash || null);
 }
 
 // ---------------------------------------------------------------- 配置
@@ -637,7 +789,7 @@ function pickTask() {
     const dist = Math.abs(i - state.current);
     if (dist < bestDist) {
       bestDist = dist;
-      best = { kind: "page", page: i, scale: t };
+      best = { kind: "page", page: i, scale: t, key: pageKey(i) };
     }
   }
   if (waiting) {
@@ -704,7 +856,7 @@ function applyRender(task, r) {
   // 描いている間にページの並びが変わっていたら、その結果は使わない
   if (task.kind === "page") {
     const p = state.pages.get(task.page);
-    if (!p || p.key !== pageKey(task.page)) return;
+    if (!p || p.key !== task.key) return; // 頼んだ時点と同じページ・同じ向きのままか
     if (!p.canvas) {
       p.canvas = document.createElement("canvas");
       p.el.insertBefore(p.canvas, p.hitsEl);
@@ -1174,7 +1326,7 @@ const pickFile = () => {
 };
 $("btn-open").addEventListener("click", pickFile);
 $("btn-open-big").addEventListener("click", pickFile);
-fileInput.addEventListener("change", () => openFile(fileInput.files[0]));
+fileInput.addEventListener("change", () => openFiles(fileInput.files));
 
 $("btn-prev").addEventListener("click", () => goToPage(state.current - 1));
 $("btn-next").addEventListener("click", () => goToPage(state.current + 1));
@@ -1376,19 +1528,19 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   $("drop-overlay").hidden = true;
-  openFile(e.dataTransfer.files[0]);
+  openFiles(e.dataTransfer.files); // 複数まとめて放したら、それぞれ別のタブで開く
 });
 
 // アプリとして入れた場合に、PDF を「このアプリで開く」から受け取る (Chrome / Edge)
 if ("launchQueue" in window) {
   window.launchQueue.setConsumer(async (params) => {
-    if (params.files?.length) openFile(await params.files[0].getFile());
+    if (params.files?.length) openFiles(await Promise.all(params.files.map((h) => h.getFile())));
   });
 }
 
 // ---------------------------------------------------------------- 起動
 
-edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
+edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
 grid.init({ state, pageW, pageH, pageId, pageKey, displayOf, goToPage, pump, toast, selectByClick });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");

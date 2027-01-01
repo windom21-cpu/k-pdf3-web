@@ -573,3 +573,14 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 @media (max-width: 900px) { #grid-hint { display: none; } }
 #font-dialog { width: min(92vw, 500px); }
 .font-never { display: block; font-size: 13px; color: var(--sub); }
+
+/* ---------- タブ (複数の PDF) ---------- */
+#tabbar { flex: none; display: flex; gap: 2px; padding: 4px 8px 0; background: #e4e7ec; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
+#tabbar[hidden] { display: none; }
+.doc-tab { flex: 0 1 220px; min-width: 90px; display: flex; align-items: center; height: 32px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; color: var(--sub); }
+.doc-tab:hover { background: #eef0f4; }
+.doc-tab.active { background: var(--bar); border-color: var(--line); color: var(--text); font-weight: 600; margin-bottom: -1px; }
+.doc-tab-name { flex: 1 1 auto; min-width: 0; height: 100%; padding: 0 4px 0 10px; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.doc-tab-close { flex: none; width: 24px; height: 24px; margin-right: 4px; border: 0; border-radius: 4px; background: none; color: inherit; font-size: 16px; line-height: 1; cursor: pointer; }
+.doc-tab-close:hover { background: #d3d7de; }
+@media (pointer: coarse) { .doc-tab { height: 40px; } .doc-tab-close { width: 32px; height: 32px; } }

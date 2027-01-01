@@ -311,15 +311,23 @@ async function idb(store, mode, fn) {
 
 let persistTimer = 0;
 let persistFailed = false;
-function persistSoon() {
+let persistPending = null;
+/** 待っている保管があれば、すぐに済ませる (別の PDF に切り替える前に呼ぶ)。 */
+function flushPersist() {
   clearTimeout(persistTimer);
+  const run = persistPending;
+  persistPending = null;
+  run?.();
+}
+function persistSoon() {
+  flushPersist(); // 別の PDF の分が待っていたら、取り消さずに先に済ませる
   const key = docKey;
   const data = JSON.stringify(overlays);
   const order = orderChanged() ? api.getOrder() : null;
   // 挿入した PDF は、いまの並びで使っているときだけ一緒に保管する
   const mainCount = api.state.doc.mainCount;
   const keep = order && order.some((e) => e.id >= mainCount) ? sources.map((x) => ({ ...x })) : [];
-  persistTimer = setTimeout(async () => {
+  persistPending = async () => {
     try {
       if (data === "[]" && !order) await idb("work", "readwrite", (s) => s.delete(key));
       else await idb("work", "readwrite", (s) => s.put({ overlays: JSON.parse(data), order, sources: keep, updated: Date.now() }, key));
@@ -329,7 +337,8 @@ function persistSoon() {
         api.toast("書き込みを端末内に保管できませんでした。ページを閉じる前に PDF として保存してください。", 9000);
       }
     }
-  }, 300);
+  };
+  persistTimer = setTimeout(flushPersist, 300);
 }
 
 // ---------------------------------------------------------------- スタンプ画像
@@ -1576,7 +1585,18 @@ async function exists(dir, name) {
 
 // ---------------------------------------------------------------- 文書の開閉
 
-export async function docOpened() {
+/**
+ * タブを離れるときに、続きから再開するための内容をまとめて返す (docOpened に渡すと元に戻る)。
+ * 端末内への保管もここで済ませる。
+ */
+export function stash() {
+  if (!canEdit || !api?.state.doc) return null;
+  commitEditing();
+  flushPersist();
+  return { overlays, order: api.getOrder(), sources: sources.slice(), undoStack, redoStack };
+}
+
+export async function docOpened(stashed) {
   if (!canEdit) return;
   const d = api.state.doc;
   docKey = d.posKey;
@@ -1587,6 +1607,33 @@ export async function docOpened() {
   redoStack = [];
   setTool("select");
   const gen = d.gen;
+  if (stashed) {
+    // タブに戻ってきた: 控えておいた内容から再開する (元に戻す履歴も続きから使える)
+    await loadAssets().catch(() => {});
+    if (!api.state.doc || api.state.doc.gen !== gen) return;
+    let ok = true;
+    for (const x of stashed.sources) {
+      try {
+        const r = await api.addSource(x.file);
+        if (r.start !== x.start || r.count !== x.count) throw new Error("mismatch");
+        sources.push({ name: x.name, file: x.file, start: r.start, count: r.count });
+      } catch {
+        ok = false;
+        break;
+      }
+      if (!api.state.doc || api.state.doc.gen !== gen) return;
+    }
+    if (ok && validOrder(stashed.order, d.srcCount)) {
+      overlays = stashed.overlays.filter((o) => o.page < d.srcCount);
+      undoStack = stashed.undoStack;
+      redoStack = stashed.redoStack;
+      if (JSON.stringify(stashed.order) !== JSON.stringify(api.getOrder())) api.setOrder(stashed.order);
+      refreshAll();
+      updateBars();
+      return;
+    }
+    sources = []; // 控えから戻せなかったときは、下の端末内の保管から戻す
+  }
   let saved = null;
   try {
     saved = await idb("work", "readonly", (s) => s.get(docKey));
