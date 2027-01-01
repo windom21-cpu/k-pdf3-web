@@ -624,6 +624,7 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 }
 #save-pop label.secure-toggle { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--text); cursor: pointer; }
 #save-pop p { margin: 8px 0 0; color: var(--sub); font-size: 12.5px; line-height: 1.6; }
+#persist-note { padding-top: 8px; border-top: 1px solid var(--line); }
 
 /* ---------- 保存していない変更の印 ---------- */
 #doc-title.dirty::before, .doc-tab.dirty .doc-tab-name::before { content: "● "; color: #c0392b; }

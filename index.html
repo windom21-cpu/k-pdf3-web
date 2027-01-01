@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
 <link rel="apple-touch-icon" href="icons/favicon-180.png">
-<link rel="stylesheet" href="css/app.css?v=25">
+<link rel="stylesheet" href="css/app.css?v=26">
 </head>
 <body>
 
@@ -276,6 +276,7 @@
 <div id="save-pop" hidden>
   <label class="secure-toggle"><input id="secure-toggle" type="checkbox" checked> 保存時に作成者などの情報を消す</label>
   <p>保存する PDF から、文書のプロパティ(作成者・タイトル・作成ソフト・作成日時など)と、追記で残った古い版の中身を消します。しおりとページの内容は変わりません。分割保存にも適用されます。</p>
+  <p id="persist-note" hidden></p>
 </div>
 <div id="shape-pop" hidden>
   <button type="button" class="shape-item" data-shape="line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L20 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>線</span></button>
@@ -365,6 +366,6 @@
 <input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
 <input id="insert-input" type="file" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.gif,.bmp,.tif,.tiff,.webp" multiple hidden>
 
-<script type="module" src="js/app.js?v=25"></script>
+<script type="module" src="js/app.js?v=26"></script>
 </body>
 </html>

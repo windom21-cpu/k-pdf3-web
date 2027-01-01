@@ -536,6 +536,36 @@ async function idb(store, mode, fn) {
   });
 }
 
+// 端末内の保管を、ブラウザに「消されにくい扱い」にしてもらう (永続化の申請)。
+// 認めるかどうかはブラウザが決める (Chrome 系は、よく使うサイトやインストール済みのアプリなら確認なしで認める。
+// Firefox は利用者に確認を出す)。認められなくても動作は変わらない。最初に何かを保管するときに 1 回だけ頼む。
+let persistAsked = false;
+function requestPersist() {
+  if (persistAsked) return;
+  persistAsked = true;
+  try {
+    navigator.storage?.persist?.().catch(() => {});
+  } catch {
+    /* 対応していないブラウザ */
+  }
+}
+async function showPersistNote() {
+  const el = $("persist-note");
+  let ok = null;
+  try {
+    ok = (await navigator.storage?.persisted?.()) ?? null;
+  } catch {
+    ok = null;
+  }
+  el.textContent =
+    ok === true
+      ? "端末内の保管: ブラウザが自動では消さない設定になっています。"
+      : ok === false
+        ? "端末内の保管: 端末の空きが少なくなると、ブラウザが自動で消すことがあります(消されにくくする申請は、ブラウザがまだ認めていません)。残したい作業は「保存」で PDF にしてください。"
+        : "";
+  el.hidden = !el.textContent;
+}
+
 let persistTimer = 0;
 let persistFailed = false;
 let persistPending = null;
@@ -548,6 +578,7 @@ function flushPersist() {
 }
 function persistSoon() {
   if (restoring) return; // 復元が済む前の空の状態で、保管してある内容を上書きしない
+  requestPersist();
   flushPersist(); // 別の PDF の分が待っていたら、取り消さずに先に済ませる
   const key = docKey;
   const data = JSON.stringify(overlays);
@@ -613,6 +644,7 @@ function whiteToTransparent(ctx) {
 }
 
 async function registerImage(file, transparent) {
+  requestPersist();
   const src = await createImageBitmap(file);
   const k = Math.min(1, IMAGE_MAX_PX / Math.max(src.width, src.height));
   const canvas = document.createElement("canvas");
@@ -2501,6 +2533,7 @@ function initSavePop() {
   btn.addEventListener("click", () => {
     if (!pop.hidden) return close();
     closeStampPop();
+    showPersistNote();
     pop.hidden = false;
     const r = btn.getBoundingClientRect();
     pop.style.top = r.bottom + 8 + "px";
