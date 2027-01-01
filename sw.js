@@ -4,7 +4,7 @@
 //   - mupdf (約 10MB、版ごとに不変): 保存分を優先する
 // 利用者が開いた PDF は保存しない。
 
-const SHELL_CACHE = "kpdf3web-shell-v19";
+const SHELL_CACHE = "kpdf3web-shell-v20";
 const VENDOR_CACHE = "kpdf3web-mupdf-1.27.0";
 const SHELL = [
   "./",
@@ -31,7 +31,8 @@ const VENDOR_URLS = new Set(VENDOR.map(abs));
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      await (await caches.open(SHELL_CACHE)).addAll(SHELL);
+      // ブラウザの一時保存 (10 分間有効) を通さずに取り直す。通すと、新しい画面に古い見た目が混ざることがある
+      await (await caches.open(SHELL_CACHE)).addAll(SHELL.map((p) => new Request(p, { cache: "reload" })));
       const vendor = await caches.open(VENDOR_CACHE);
       for (const path of VENDOR) {
         if (!(await vendor.match(abs(path)))) await vendor.add(path);

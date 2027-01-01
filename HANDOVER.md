@@ -55,6 +55,7 @@ python tools/regress.py   # 見直しで直した不具合が再発していな�
   `gh api repos/windom21-cpu/k-pdf3-web/pages/builds/latest --jq '.status + " " + .commit[0:7]'`
 - 画面を変えたときは `sw.js` の `SHELL_CACHE` の番号を 1 つ上げる(古い画面が残らないようにするため)。
   新しいファイルを足したときは `sw.js` の `SHELL` の一覧にも足す。
+  あわせて `index.html` の `css/app.css?v=` の番号も同じ数に上げる(古い見た目が新しい画面に混ざらないようにするため)。
 
 ## 3. 構成
 
