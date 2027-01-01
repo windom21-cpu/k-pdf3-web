@@ -205,8 +205,18 @@ const num = (v) => {
  * 書き込み (PNG 画像) を各ページに焼き込んだ PDF を作る。
  * 表示中の文書は変えず、同じファイルを別に開いて加工する。
  *
- * items : [{ page, x, y, w, h, img }] — 座標は表示どおりのページ左上原点の pt。
+ * items : [{ page, x, y, w, h, img }]            画像として焼き込む書き込み
+ *         [{ page, x, y, w, h, fill: [r, g, b], redact: true }]  墨消し
+ *         座標は表示どおりのページ左上原点の pt。
  * images: PNG のバイト列の配列。img はその番号 (同じ画像を複数箇所で使い回せる)。
+ *
+ * 墨消しは、塗りつぶすだけでなく、その範囲の文字・画像・線を PDF の中身から削除する
+ * (アプリ版 K-PDF3 と同じ方式):
+ *   - 文字: 範囲に少しでも掛かる文字は丸ごと削除
+ *   - 画像 (スキャンなど): 覆われた画素だけを消す (画像全体は残す)
+ *   - 線画: 範囲に完全に入っているものだけ削除 (表の罫線などは残す)
+ * 削除に失敗した場合は例外にして保存を中止する (塗っただけの PDF は作らない)。
+ * 保存時は不要になった中身を捨てて書き出す (古い中身が残らないようにする)。
  */
 function exportWithOverlays(items, images) {
   const stream = new mupdf.Stream(new BlobStreamHandle(currentFile));
@@ -235,10 +245,29 @@ function exportWithOverlays(items, images) {
     };
 
     let serial = 0;
+    let redacted = false;
     for (const [pageIndex, list] of byPage) {
       const page = pdf.loadPage(pageIndex);
       try {
         const bounds = page.getBounds();
+
+        // 墨消し: 先に中身を削除する (この後で塗りと他の書き込みを上に載せる)
+        const redactions = list.filter((it) => it.redact);
+        if (redactions.length) {
+          for (const it of redactions) {
+            const x = it.x + bounds[0];
+            const y = it.y + bounds[1];
+            page.createAnnotation("Redact").setRect([x, y, x + it.w, y + it.h]);
+          }
+          page.applyRedactions(
+            false, // 塗りは下で自前で描く
+            mupdf.PDFPage.REDACT_IMAGE_PIXELS,
+            mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
+            mupdf.PDFPage.REDACT_TEXT_REMOVE,
+          );
+          redacted = true;
+        }
+
         // 表示座標 (左上原点・回転後) → PDF 本来の座標 への変換
         const inv = mupdf.Matrix.invert(page.getTransform());
         const pageObj = page.getObject();
@@ -255,14 +284,19 @@ function exportWithOverlays(items, images) {
         pageObj.put("Resources", res);
 
         let ops = "Q\n";
-        for (const it of list) {
-          const name = `KpW${++serial}`;
-          xobj.put(name, imageRef(it.img));
+        // 塗り (墨消し) を先に描き、文字やスタンプをその上に載せる
+        for (const it of [...list.filter((i) => i.fill), ...list.filter((i) => !i.fill)]) {
           const x = it.x + bounds[0];
           const y = it.y + bounds[1];
-          // 画像の単位正方形 (左下原点) を、表示座標の矩形に置く
+          // 単位正方形 (左下原点) を、表示座標の矩形に置く
           const m = mupdf.Matrix.concat([it.w, 0, 0, -it.h, x, y + it.h], inv);
-          ops += `q ${m.map(num).join(" ")} cm /${name} Do Q\n`;
+          if (it.fill) {
+            ops += `q ${it.fill.map(num).join(" ")} rg ${m.map(num).join(" ")} cm 0 0 1 1 re f Q\n`;
+          } else {
+            const name = `KpW${++serial}`;
+            xobj.put(name, imageRef(it.img));
+            ops += `q ${m.map(num).join(" ")} cm /${name} Do Q\n`;
+          }
         }
 
         // 元の内容を q ... Q で包み、元の描画状態に影響されない位置へ書き足す
@@ -278,8 +312,9 @@ function exportWithOverlays(items, images) {
       }
     }
 
-    // 書き足した画像を圧縮する (指定しないと無圧縮のまま入り、数 MB 単位で膨らむ)
-    const buf = pdf.saveToBuffer("compress=yes");
+    // 書き足した画像を圧縮する (指定しないと無圧縮のまま入り、数 MB 単位で膨らむ)。
+    // 墨消しがあるときは、削除した中身が残らないよう不要なものを捨てて書き出す。
+    const buf = pdf.saveToBuffer(redacted ? "garbage=yes,compress=yes" : "compress=yes");
     try {
       return new Uint8Array(buf.asUint8Array()); // wasm ヒープからコピー
     } finally {

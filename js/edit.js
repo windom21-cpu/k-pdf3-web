@@ -9,6 +9,8 @@
 //   type "text"  : props { text, fontSize, fontId, color }
 //   type "stamp" : props { kind: "text-frame", text, fontSize, color, frame }
 //                  props { kind: "image", assetId }
+//   type "redaction" : props { color: "black" | "white" }
+//                  保存するとき、範囲内の文字・画像を PDF の中身から削除する (pdf-worker.js)
 //
 // 画面に出す内容と保存する内容は、同じ関数 (drawOverlay) で canvas に描く。
 // 画面と保存結果で位置や改行がずれないようにするため。
@@ -105,7 +107,8 @@ let overlays = [];
 let docKey = null;
 let selectedId = null;
 let editing = null; // { ov, textarea, before, isNew }
-let tool = "select"; // "select" | "text" | "stamp"
+let tool = "select"; // "select" | "text" | "stamp" | "redact"
+let redactColor = "black";
 let stampSpec = null; // これから押すスタンプ { w, h, props }
 let undoStack = [];
 let redoStack = [];
@@ -232,6 +235,11 @@ function drawTextStamp(ctx, ov) {
 function drawOverlay(ctx, ov) {
   if (ov.type === "text") return drawText(ctx, ov);
   if (ov.type === "stamp" && ov.props.kind === "text-frame") return drawTextStamp(ctx, ov);
+  if (ov.type === "redaction") {
+    ctx.fillStyle = ov.props.color === "white" ? "#ffffff" : "#000000";
+    ctx.fillRect(0, 0, ov.w, ov.h);
+    return;
+  }
   if (ov.type === "stamp" && ov.props.kind === "image") {
     const bmp = assetBitmap(ov.props.assetId);
     if (bmp) {
@@ -419,7 +427,7 @@ function buildLayer(i, p) {
     if (ov.page !== i) continue;
     const selected = ov.id === selectedId;
     const el = document.createElement("div");
-    el.className = "ov" + (selected ? " selected" : "");
+    el.className = "ov" + (selected ? " selected" : "") + (ov.type === "redaction" ? ` redact ${ov.props.color}` : "");
     el.dataset.id = ov.id;
     el.style.left = ov.x * z + "px";
     el.style.top = ov.y * z + "px";
@@ -429,7 +437,7 @@ function buildLayer(i, p) {
     const canvas = document.createElement("canvas");
     renderToCanvas(canvas, ov, z * dpr);
     el.appendChild(canvas);
-    if (selected && ov.type === "stamp") {
+    if (selected && (ov.type === "stamp" || ov.type === "redaction")) {
       const handle = document.createElement("div");
       handle.className = "ov-handle";
       handle.title = "ドラッグで大きさを変える";
@@ -705,6 +713,8 @@ function setTool(name) {
   if (name !== "stamp") stampSpec = null;
   document.body.classList.toggle("tool-text", name === "text");
   document.body.classList.toggle("tool-stamp", name === "stamp");
+  document.body.classList.toggle("tool-redact", name === "redact");
+  $("btn-redact").classList.toggle("active", name === "redact");
   $("btn-text").classList.toggle("active", name === "text");
   $("btn-stamp").classList.toggle("active", name === "stamp");
   if (name !== "stamp") $("stamp-ghost").hidden = true;
@@ -720,7 +730,22 @@ function select(id) {
 
 function updateBars() {
   const ov = byId(selectedId);
-  const kind = ov ? (ov.type === "text" ? "text" : ov.props.kind === "image" ? "image" : "stamp") : tool === "text" ? "text" : tool === "stamp" ? "placing" : "";
+  const kind = ov
+    ? ov.type === "text"
+      ? "text"
+      : ov.type === "redaction"
+        ? "redact"
+        : ov.props.kind === "image"
+          ? "image"
+          : "stamp"
+    : tool === "text"
+      ? "text"
+      : tool === "stamp"
+        ? "placing"
+        : tool === "redact"
+          ? "redact"
+          : "";
+  if (kind === "redact") $("prop-redact").value = ov ? ov.props.color : redactColor;
   const bar = $("propbar");
   // 出したり消したりするとページが上下に動くので、PDF を開いている間は常に出しておく
   bar.hidden = !api.state.doc;
@@ -749,6 +774,7 @@ function applyProp(key, value) {
     editing.textarea.focus();
     return;
   }
+  if (ov.type === "redaction") return;
   if (ov.type === "stamp" && (ov.props.kind !== "text-frame" || (key !== "color" && key !== "font"))) return;
   mutate(() => {
     ov.props[key] = value;
@@ -778,6 +804,19 @@ function onPointerDown(e) {
   const pageEl = e.target.closest(".page");
 
   const onSelected = e.target.closest(".ov.selected");
+  if (tool === "redact" && !onSelected) {
+    if (!pageEl) return;
+    e.preventDefault();
+    const i = Number(pageEl.dataset.page);
+    const rect = pageEl.getBoundingClientRect();
+    const z = api.pageZoom(i);
+    const box = document.createElement("div");
+    box.className = `redact-draft ${redactColor}`;
+    pageEl.appendChild(box);
+    drag = { mode: "draw", page: i, rect, z, box, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, moved: false, ov: null };
+    if (selectedId) select(null);
+    return;
+  }
   if (tool === "stamp" && stampSpec && !onSelected) {
     if (!pageEl) return;
     e.preventDefault();
@@ -825,9 +864,36 @@ function onPointerMove(e) {
   const dy = e.clientY - drag.startY;
   if (!drag.moved && Math.hypot(dx, dy) < 3) return;
   drag.moved = true;
+  if (drag.mode === "draw") {
+    // ページの中に収めた矩形 (pt)
+    const { rect, z, page } = drag;
+    const cl = (v, max) => Math.min(Math.max(0, v), max);
+    const x1 = cl((drag.startX - rect.left) / z, api.pageW(page));
+    const y1 = cl((drag.startY - rect.top) / z, api.pageH(page));
+    const x2 = cl((e.clientX - rect.left) / z, api.pageW(page));
+    const y2 = cl((e.clientY - rect.top) / z, api.pageH(page));
+    drag.r = { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
+    const s = drag.box.style;
+    s.left = drag.r.x * z + "px";
+    s.top = drag.r.y * z + "px";
+    s.width = drag.r.w * z + "px";
+    s.height = drag.r.h * z + "px";
+    return;
+  }
   const ov = drag.ov;
   const z = api.pageZoom(ov.page);
   const el = document.querySelector(`.ov[data-id="${ov.id}"]`);
+  if (drag.mode === "resize" && ov.type === "redaction") {
+    // 墨消しは縦横を自由に変える
+    const w = Math.min(Math.max(2, drag.w0 + dx / z), api.pageW(ov.page) - ov.x);
+    const h = Math.min(Math.max(2, drag.h0 + dy / z), api.pageH(ov.page) - ov.y);
+    drag.free = { w, h };
+    if (el) {
+      el.style.width = w * z + "px";
+      el.style.height = h * z + "px";
+    }
+    return;
+  }
   if (drag.mode === "resize" && ov.props.spacing) {
     // 字間を合わせる日付印は、幅だけを変える
     const w = Math.min(Math.max(ov.props.fontSize * 2, drag.w0 + dx / z), api.pageW(ov.page) - ov.x);
@@ -865,7 +931,24 @@ function onPointerUp(e) {
   if (!drag || e.pointerId !== drag.pointerId) return;
   const d = drag;
   drag = null;
+  if (d.mode === "draw") {
+    d.box.remove();
+    if (!d.moved || !d.r || d.r.w < 2 || d.r.h < 2) return;
+    const ov = { id: crypto.randomUUID(), page: d.page, type: "redaction", ...d.r, props: { color: redactColor } };
+    mutate(() => {
+      overlays.push(ov);
+      selectedId = ov.id;
+    });
+    return;
+  }
   if (!d.moved) return;
+  if (d.mode === "resize" && d.free) {
+    mutate(() => {
+      d.ov.w = d.free.w;
+      d.ov.h = d.free.h;
+    });
+    return;
+  }
   if (d.mode === "resize") {
     if (!d.k || Math.abs(d.k - 1) < 0.001) return refreshAll();
     mutate(() => {
@@ -937,8 +1020,15 @@ async function save() {
     const images = []; // 同じ画像スタンプを何回押しても、PDF に入れる画像は 1 つ
     const imageIndex = new Map();
     const canvas = document.createElement("canvas");
+    let redactCount = 0;
     for (const ov of overlays) {
       let img;
+      if (ov.type === "redaction") {
+        redactCount++;
+        const fill = ov.props.color === "white" ? [1, 1, 1] : [0, 0, 0];
+        items.push({ page: ov.page, x: ov.x, y: ov.y, w: ov.w, h: ov.h, fill, redact: true });
+        continue;
+      }
       if (ov.type === "stamp" && ov.props.kind === "image") {
         const a = assets.get(ov.props.assetId);
         if (!a) throw new Error("スタンプ画像が見つかりません(この端末の保管内容が消えた可能性があります)");
@@ -963,7 +1053,7 @@ async function save() {
       const w = await handle.createWritable();
       await w.write(blob);
       await w.close();
-      api.toast(`保存しました: ${handle.name}`);
+      api.toast(`保存しました: ${handle.name}` + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
       // 開いている PDF 自身に上書きした場合は、読み取り元が変わるので開き直す
       let readable = true;
       try {
@@ -978,7 +1068,7 @@ async function save() {
       a.download = d.name;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      api.toast("書き込み済みの PDF をダウンロードしました。");
+      api.toast("書き込み済みの PDF をダウンロードしました。" + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
     }
   } catch (e) {
     api.toast("保存できませんでした: " + (e?.message || e), 9000);
@@ -1054,6 +1144,20 @@ export function init(a) {
     commitEditing();
     closeStampPop();
     setTool(tool === "text" ? "select" : "text");
+  });
+  $("btn-redact").addEventListener("click", () => {
+    commitEditing();
+    closeStampPop();
+    setTool(tool === "redact" ? "select" : "redact");
+  });
+  $("prop-redact").addEventListener("change", (e) => {
+    const ov = byId(selectedId);
+    if (ov && ov.type === "redaction") {
+      mutate(() => {
+        ov.props.color = e.target.value;
+      });
+    }
+    redactColor = e.target.value;
   });
   $("btn-stamp").addEventListener("click", () => {
     commitEditing();
