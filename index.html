@@ -57,6 +57,9 @@
     </button>
     <button id="btn-print" class="tb-btn tb-text" title="印刷 (Ctrl+P)。書き込みを入れた内容をブラウザの印刷画面に渡します。サムネイルで 2 ページ以上選んでいれば、そのページだけを印刷します。">印刷</button>
     <button id="btn-save" class="tb-btn tb-text" title="書き込みを入れた PDF を保存 (Ctrl+S)">保存</button>
+    <button id="btn-save-opt" class="tb-btn" title="保存の設定(作成者などの情報を消すかどうか)" aria-label="保存の設定" aria-haspopup="true" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
   </div>
 
   <button id="btn-search" class="tb-btn" title="検索 (Ctrl+F)" aria-label="検索">
@@ -66,7 +69,7 @@
 
 <nav id="tabbar" hidden aria-label="開いている PDF"></nav>
 
-<div id="propbar" hidden>
+<div id="propbar" hidden><div id="propbar-in">
   <label class="for-text">書体
     <select id="prop-font">
       <option value="mincho">明朝</option>
@@ -96,13 +99,11 @@
     <select id="prop-stampfont"></select>
   </label>
   <button id="btn-delete" class="tb-btn tb-text" disabled>削除</button>
-  <span class="propbar-hint hint-idle">「文字」「スタンプ」で書き込み / 書き込んだものはクリックで選択</span>
   <span class="propbar-hint hint-redact">ドラッグで範囲を指定(続けて指定できます)/ 保存すると範囲内の文字・画像を PDF から削除 / Esc で終了</span>
   <span class="propbar-hint hint-text">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
   <span class="propbar-hint hint-placing">ページをクリックして押す(続けて押せます)/ Esc で終了</span>
   <span class="propbar-hint hint-stamp">ドラッグで移動 / 右下の角をドラッグで大きさ・幅を変更</span>
-  <label class="secure-toggle" title="保存する PDF から、文書のプロパティ(作成者・タイトル・作成ソフト・作成日時など)と、追記で残った古い版の中身を消します。しおりとページの内容は変わりません。分割保存にも適用されます。"><input id="secure-toggle" type="checkbox" checked> 保存時に作成者などの情報を消す</label>
-</div>
+</div></div>
 
 <div id="body">
   <div id="backdrop" hidden></div>
@@ -236,6 +237,10 @@
     <label><input id="stamp-transparent" type="checkbox" checked> 白地を透明にする(印影のスキャン向け)</label>
     <input id="stamp-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" hidden>
   </div>
+</div>
+<div id="save-pop" hidden>
+  <label class="secure-toggle"><input id="secure-toggle" type="checkbox" checked> 保存時に作成者などの情報を消す</label>
+  <p>保存する PDF から、文書のプロパティ(作成者・タイトル・作成ソフト・作成日時など)と、追記で残った古い版の中身を消します。しおりとページの内容は変わりません。分割保存にも適用されます。</p>
 </div>
 <div id="stamp-ghost" hidden><canvas></canvas></div>
 

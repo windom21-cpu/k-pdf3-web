@@ -818,7 +818,7 @@ function updateBars() {
           : "";
   if (kind === "redact") $("prop-redact").value = ov ? ov.props.color : redactColor;
   const bar = $("propbar");
-  // 出したり消したりするとページが上下に動くので、PDF を開いている間は常に出しておく
+  // 帯はページの右上に浮かせてある (高さを取らない)。何も選んでいないとき (idle) は CSS で隠す
   bar.hidden = !api.state.doc;
   bar.dataset.kind = kind || "idle";
   const src = ov ? ov.props : defaults;
@@ -1873,6 +1873,34 @@ export function docClosed() {
   }
 }
 
+// 「保存」の右の ▾: 保存時に情報を消すかどうかの設定を出す
+function initSavePop() {
+  const pop = $("save-pop");
+  const btn = $("btn-save-opt");
+  const close = () => {
+    pop.hidden = true;
+    btn.classList.remove("active");
+    btn.setAttribute("aria-expanded", "false");
+  };
+  btn.addEventListener("click", () => {
+    if (!pop.hidden) return close();
+    closeStampPop();
+    pop.hidden = false;
+    const r = btn.getBoundingClientRect();
+    pop.style.top = r.bottom + 8 + "px";
+    pop.style.left = Math.max(12, Math.min(r.right - pop.offsetWidth, window.innerWidth - pop.offsetWidth - 12)) + "px";
+    btn.classList.add("active");
+    btn.setAttribute("aria-expanded", "true");
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!pop.hidden && !pop.contains(e.target) && !btn.contains(e.target)) close();
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !pop.hidden) close();
+  }, true);
+  window.addEventListener("resize", close);
+}
+
 // ---------------------------------------------------------------- 初期化
 
 export function init(a) {
@@ -2029,6 +2057,7 @@ export function init(a) {
   initFontDialog();
   $("secure-toggle").checked = secureOn();
   $("secure-toggle").addEventListener("change", (e) => localStorage.setItem(SECURE_KEY, e.target.checked ? "1" : "0"));
+  initSavePop();
 
   $("btn-undo").addEventListener("click", undo);
   $("btn-redo").addEventListener("click", redo);

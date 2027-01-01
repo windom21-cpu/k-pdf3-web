@@ -4,7 +4,7 @@
 //   - mupdf (約 10MB、版ごとに不変): 保存分を優先する
 // 利用者が開いた PDF は保存しない。
 
-const SHELL_CACHE = "kpdf3web-shell-v18";
+const SHELL_CACHE = "kpdf3web-shell-v19";
 const VENDOR_CACHE = "kpdf3web-mupdf-1.27.0";
 const SHELL = [
   "./",

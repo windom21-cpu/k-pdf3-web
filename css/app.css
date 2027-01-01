@@ -386,20 +386,29 @@ body.has-doc #viewer { overflow-y: scroll; }
 /* ---------- 編集 (PC のみ) ---------- */
 #edit-group, #propbar { display: none; }
 body.can-edit.has-doc #edit-group { display: flex; margin: 0 6px; padding: 0 6px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); gap: 4px; }
-body.can-edit.has-doc #propbar:not([hidden]) {
-  flex: none;
+/* 設定の帯は高さを取らず、ページの右上に浮かせる (閲覧の縦幅を減らさない。出入りでページも動かない)。
+   文字・スタンプ・墨消しを使っている間と、書き込みを選んでいる間だけ出る */
+body.can-edit.has-doc #propbar:not([hidden]) { flex: none; display: block; position: relative; height: 0; z-index: 30; }
+#propbar-in {
+  position: absolute;
+  top: 8px;
+  right: 24px;
+  max-width: calc(100vw - 36px);
   display: flex;
   align-items: center;
   gap: 14px;
   padding: 4px 12px;
   background: #fff;
-  border-bottom: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .18);
   font-size: 13px;
 }
+#propbar[data-kind="idle"] #propbar-in, body.grid-open #propbar-in { display: none; }
 #propbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--sub); }
 #propbar select { height: 30px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text); font: inherit; padding: 0 6px; }
 #propbar .tb-btn { height: 30px; }
-.propbar-hint { color: var(--sub); margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.propbar-hint { color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #btn-save.attention { background: var(--accent); border-color: var(--accent); color: #fff; }
 #btn-save.attention:hover { filter: brightness(1.08); background: var(--accent); }
 
@@ -505,10 +514,6 @@ body.tool-stamp .ov.selected { pointer-events: auto; }
 #date-preview-box { display: flex; align-items: center; justify-content: center; height: 96px; margin-top: 14px; background: #f4f5f7; border-radius: 8px; }
 #date-preview { display: block; }
 
-/* 何も選んでいないとき: 帯は残して中身だけ隠す (帯の出入りでページが動かないように) */
-#propbar { min-height: 39px; }
-#propbar[data-kind="idle"] label, #propbar[data-kind="idle"] #btn-delete { display: none; }
-#propbar[data-kind="idle"] .hint-idle { display: block; margin-left: 0; }
 
 /* 日付印用の数字書体 (アプリ版 K-PDF3 と同じもの。vendor/fonts/CrashNumbering-LICENSE.txt) */
 @font-face {
@@ -594,8 +599,22 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 @media (pointer: coarse) { .doc-tab { height: 40px; } .doc-tab-close { width: 32px; height: 32px; } }
 
 /* ---------- 保存時の情報消去 ---------- */
-#propbar label.secure-toggle { display: flex !important; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; font-size: 13px; color: var(--text); cursor: pointer; }
-#propbar .propbar-hint + label.secure-toggle { padding-left: 12px; }
+/* 「保存」の右の ▾ で開く小さな設定 */
+#btn-save-opt { min-width: 24px; padding: 0 2px; margin-left: -2px; }
+#btn-save-opt svg { width: 18px; height: 18px; }
+#save-pop {
+  position: fixed;
+  z-index: 40;
+  width: min(340px, calc(100vw - 24px));
+  padding: 12px 14px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, .22);
+  font-size: 13px;
+}
+#save-pop label.secure-toggle { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--text); cursor: pointer; }
+#save-pop p { margin: 8px 0 0; color: var(--sub); font-size: 12.5px; line-height: 1.6; }
 
 /* ---------- 保存していない変更の印 ---------- */
 #doc-title.dirty::before, .doc-tab.dirty .doc-tab-name::before { content: "● "; color: #c0392b; }
@@ -612,3 +631,10 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 #share-url { flex: 1 1 auto; min-width: 0; height: 40px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; font-size: 13px; }
 #share-url-row button { flex: none; height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); font: inherit; cursor: pointer; white-space: nowrap; }
 .share-tip { margin: 12px 0 0 !important; font-size: 12.5px; line-height: 1.7; }
+
+/* 幅の狭い PC 画面: ボタンの余白を詰めて、検索ボタンが右にはみ出さないようにする */
+@media (max-width: 1100px) {
+  body.can-edit .tb-btn.tb-text { padding: 0 8px; }
+  body.can-edit #edit-group { margin: 0 2px; padding: 0 4px; }
+  .tb-group { flex: none; } /* 縮むのはファイル名だけにする (ボタン同士が重ならないように) */
+}
