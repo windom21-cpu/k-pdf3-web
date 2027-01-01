@@ -11,7 +11,7 @@
 //                  props { kind: "image", assetId }
 //   type "redaction" : props { color: "black" | "white" }
 //                  保存するとき、範囲内の文字・画像を PDF の中身から削除する (pdf-worker.js)
-//   type "shape" : props { kind: "line" | "arrow" | "rect" | "ellipse", color, width }
+//   type "shape" : props { kind: "line" | "arrow" | "rect" | "ellipse", color, width, dash?: "solid" | "dash" | "dot" }
 //                  線と矢印は、枠の内側 (linePad だけ内側) の角から角へ引く。props { sx, sy } が始点の角。
 //                  図形は向きを持たない (ページを回したら枠と角を回すだけ。ov.rot は付けない)
 //   type "callout" : props { text, fontSize, fontId, color, pad, tip: { x, y } }
@@ -118,7 +118,7 @@ let selectedId = null;
 let editing = null; // { ov, textarea, before, isNew }
 let tool = "select"; // "select" | "text" | "stamp" | "redact" | "shape" | "callout"
 let shapeKind = "arrow"; // これから描く図形
-const shapeDefaults = { color: "red", width: 1.5 };
+const shapeDefaults = { color: "red", width: 1.5, dash: "solid" };
 const calloutDefaults = { fontId: "mincho", fontSize: 11, color: "red" };
 let redactColor = "black";
 let stampSpec = null; // これから押すスタンプ { w, h, props }
@@ -298,9 +298,11 @@ function shapeParts(ov) {
     return [{ d: [...pts.map((q, i) => [i ? "L" : "M", q[0], q[1]]), ["Z"]], fill: "#ffffff", stroke: color, lw: CALLOUT_LW }];
   }
   const lw = p.width;
+  // 線種 (線の端は丸いので、破線は「線の長さ + 太さ」、点線は丸い点になる)
+  const dash = p.dash === "dash" ? [lw * 3 + 1, lw * 3 + 2] : p.dash === "dot" ? [0.01, lw * 2.5 + 1] : null;
   if (p.kind === "rect") {
     const i = lw / 2;
-    return [{ d: [["M", i, i], ["L", w - i, i], ["L", w - i, h - i], ["L", i, h - i], ["Z"]], stroke: color, lw }];
+    return [{ d: [["M", i, i], ["L", w - i, i], ["L", w - i, h - i], ["L", i, h - i], ["Z"]], stroke: color, lw, dash }];
   }
   if (p.kind === "ellipse") {
     const cx = w / 2;
@@ -320,6 +322,7 @@ function shapeParts(ov) {
         ],
         stroke: color,
         lw,
+        dash,
       },
     ];
   }
@@ -327,7 +330,7 @@ function shapeParts(ov) {
   const [ea, eb] = lineEnds(ov);
   const a = [ea[0] - ov.x, ea[1] - ov.y];
   const b = [eb[0] - ov.x, eb[1] - ov.y];
-  if (p.kind !== "arrow") return [{ d: [["M", ...a], ["L", ...b]], stroke: color, lw }];
+  if (p.kind !== "arrow") return [{ d: [["M", ...a], ["L", ...b]], stroke: color, lw, dash }];
   const dist = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
   const ux = (b[0] - a[0]) / dist;
   const uy = (b[1] - a[1]) / dist;
@@ -335,7 +338,7 @@ function shapeParts(ov) {
   const W = (lw * 1.6 + 2.2) * (L / (lw * 4 + 5)); // 矢じりの半分の幅
   const base = [b[0] - ux * L, b[1] - uy * L];
   return [
-    { d: [["M", ...a], ["L", b[0] - ux * L * 0.8, b[1] - uy * L * 0.8]], stroke: color, lw },
+    { d: [["M", ...a], ["L", b[0] - ux * L * 0.8, b[1] - uy * L * 0.8]], stroke: color, lw, dash },
     { d: [["M", ...b], ["L", base[0] - uy * W, base[1] + ux * W], ["L", base[0] + uy * W, base[1] - ux * W], ["Z"]], fill: color },
   ];
 }
@@ -358,7 +361,9 @@ function drawParts(ctx, parts) {
     if (part.stroke) {
       ctx.strokeStyle = part.stroke;
       ctx.lineWidth = part.lw;
+      ctx.setLineDash(part.dash || []);
       ctx.stroke();
+      ctx.setLineDash([]);
     }
   }
 }
@@ -376,7 +381,7 @@ function pathItem(ov, at) {
   let ops = `${cos} ${sin} ${-sin} ${cos} ${n(ov.x + tx)} ${n(ov.y + ty)} cm 1 j 1 J\n`;
   for (const part of shapeParts(ov)) {
     if (part.fill) ops += hexRgb(part.fill).map(n).join(" ") + " rg ";
-    if (part.stroke) ops += hexRgb(part.stroke).map(n).join(" ") + ` RG ${n(part.lw)} w `;
+    if (part.stroke) ops += hexRgb(part.stroke).map(n).join(" ") + ` RG ${n(part.lw)} w [${(part.dash || []).map(n).join(" ")}] 0 d `;
     for (const c of part.d) {
       if (c[0] === "M") ops += `${n(c[1])} ${n(c[2])} m `;
       else if (c[0] === "L") ops += `${n(c[1])} ${n(c[2])} l `;
@@ -1116,7 +1121,10 @@ function updateBars() {
     $("prop-size").value = String(src.fontSize);
   }
   if (kind && kind !== "redact" && kind !== "image" && kind !== "placing") $("prop-color").value = src.color;
-  if (kind === "shape" || kind === "drawing") $("prop-width").value = String(src.width);
+  if (kind === "shape" || kind === "drawing") {
+    $("prop-width").value = String(src.width);
+    $("prop-dash").value = src.dash || "solid";
+  }
   if (kind === "stamp") $("prop-stampfont").value = src.font || "gothic";
   $("btn-delete").disabled = !ov;
   $("btn-undo").disabled = !undoStack.length;
@@ -2475,6 +2483,7 @@ export function init(a) {
   initShapePop();
   initEditToggle();
   $("prop-width").addEventListener("change", (e) => applyProp("width", Number(e.target.value)));
+  $("prop-dash").addEventListener("change", (e) => applyProp("dash", e.target.value));
   $("prop-redact").addEventListener("change", (e) => {
     const ov = byId(selectedId);
     if (ov && ov.type === "redaction") {

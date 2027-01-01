@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
 <link rel="apple-touch-icon" href="icons/favicon-180.png">
-<link rel="stylesheet" href="css/app.css?v=22">
+<link rel="stylesheet" href="css/app.css?v=23">
 </head>
 <body>
 
@@ -86,6 +86,13 @@
       <option value="0.75">細い</option>
       <option value="1.5">ふつう</option>
       <option value="3">太い</option>
+    </select>
+  </label>
+  <label class="for-width">線
+    <select id="prop-dash">
+      <option value="solid">実線</option>
+      <option value="dash">破線</option>
+      <option value="dot">点線</option>
     </select>
   </label>
   <label class="for-redact">塗りの色
@@ -358,6 +365,6 @@
 <input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
 <input id="insert-input" type="file" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.gif,.bmp,.tif,.tiff,.webp" multiple hidden>
 
-<script type="module" src="js/app.js?v=22"></script>
+<script type="module" src="js/app.js?v=23"></script>
 </body>
 </html>
