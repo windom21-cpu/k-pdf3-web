@@ -594,3 +594,13 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 
 /* ---------- 印刷 ---------- */
 #print-frame { position: fixed; right: 0; bottom: 0; width: 10px; height: 10px; border: 0; opacity: 0; pointer-events: none; }
+
+/* ---------- ほかの端末で開く ---------- */
+.link-btn { margin-top: 10px; padding: 6px 4px; border: 0; background: none; color: var(--accent); font: inherit; font-size: 14px; text-decoration: underline; cursor: pointer; }
+#share-dialog { width: min(92vw, 400px); }
+#share-qr-box { display: flex; justify-content: center; margin: 4px 0 12px; }
+#share-qr { width: min(70vw, 240px); height: auto; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 6px; }
+#share-url-row { display: flex; gap: 6px; }
+#share-url { flex: 1 1 auto; min-width: 0; height: 40px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; font-size: 13px; }
+#share-url-row button { flex: none; height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); font: inherit; cursor: pointer; white-space: nowrap; }
+.share-tip { margin: 12px 0 0 !important; font-size: 12.5px; line-height: 1.7; }

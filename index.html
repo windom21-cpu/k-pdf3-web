@@ -172,6 +172,7 @@
         <button id="btn-open-big">PDF を開く</button>
         <p class="hint hint-drop">この画面に PDF をドラッグしても開けます。</p>
         <p class="hint">PDF はこの端末の中だけで処理され、外部には送信されません。</p>
+        <button id="btn-share" type="button" class="link-btn">ほかの端末で開く(QR コード・アドレスの共有)</button>
       </div>
     </div>
 
@@ -251,6 +252,21 @@
       <button type="submit" class="primary">開く</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="share-dialog">
+  <h2>ほかの端末で開く</h2>
+  <p>タブレットやスマホのカメラで、この QR コードを読み取ってください。</p>
+  <div id="share-qr-box"><canvas id="share-qr" width="10" height="10" role="img" aria-label="このアプリのアドレスの QR コード"></canvas></div>
+  <div id="share-url-row">
+    <input id="share-url" type="text" readonly aria-label="このアプリのアドレス">
+    <button type="button" id="share-copy">コピー</button>
+    <button type="button" id="share-send" hidden>共有</button>
+  </div>
+  <p class="share-tip">一度開いた端末では、アイコンを置いておくと次からアドレスが要りません。<br>iPad・iPhone: 共有ボタン →「ホーム画面に追加」<br>PC(Chrome・Edge): アドレス欄の右端のインストールのアイコン</p>
+  <div class="dialog-buttons">
+    <button type="button" id="share-close" class="primary">閉じる</button>
+  </div>
 </dialog>
 
 <dialog id="font-dialog">

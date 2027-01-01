@@ -1551,6 +1551,77 @@ if ("launchQueue" in window) {
   });
 }
 
+// ---------------------------------------------------------------- ほかの端末で開く (アドレスの配布)
+//
+// アドレスを手で打たずに済むよう、QR コード・コピー・端末の共有機能を出す。
+// QR コードはこの端末の中で作る (外部のサービスには何も送らない)。
+
+let qrLoading = null;
+function loadQrLib() {
+  qrLoading ??= new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "vendor/qrcode/qrcode.js";
+    s.onload = () => (window.qrcode ? resolve(window.qrcode) : reject(new Error("QR コードの部品を読み込めませんでした")));
+    s.onerror = () => reject(new Error("QR コードの部品を読み込めませんでした"));
+    document.head.appendChild(s);
+  });
+  return qrLoading;
+}
+
+/** このアプリのアドレス (開いている PDF や検索語などは含めない)。 */
+function appUrl() {
+  const u = new URL(location.href);
+  u.search = "";
+  u.hash = "";
+  u.pathname = u.pathname.replace(/index\.html$/, "");
+  return u.href;
+}
+
+async function openShare() {
+  const url = appUrl();
+  $("share-url").value = url;
+  $("share-send").hidden = !navigator.share;
+  $("share-copy").textContent = "コピー";
+  $("share-dialog").showModal();
+  try {
+    const make = await loadQrLib();
+    const qr = make(0, "M"); // 大きさは自動、誤り訂正は中くらい
+    qr.addData(url);
+    qr.make();
+    const n = qr.getModuleCount();
+    const cell = 6;
+    const margin = 4 * cell; // 読み取りに必要な白い余白
+    const canvas = $("share-qr");
+    canvas.width = canvas.height = n * cell + margin * 2;
+    const g = canvas.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    g.fillStyle = "#000";
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) if (qr.isDark(r, c)) g.fillRect(margin + c * cell, margin + r * cell, cell, cell);
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+$("btn-share").addEventListener("click", openShare);
+$("share-close").addEventListener("click", () => $("share-dialog").close());
+$("share-url").addEventListener("focus", (e) => e.target.select());
+$("share-copy").addEventListener("click", async () => {
+  const input = $("share-url");
+  try {
+    await navigator.clipboard.writeText(input.value);
+  } catch {
+    input.select();
+    document.execCommand("copy");
+  }
+  $("share-copy").textContent = "コピーしました";
+});
+$("share-send").addEventListener("click", () => {
+  navigator.share({ title: "K-PDF3 Web", url: $("share-url").value }).catch(() => {});
+});
+
 // ---------------------------------------------------------------- 起動
 
 edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, setDirty, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
