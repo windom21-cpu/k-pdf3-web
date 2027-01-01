@@ -1,0 +1,294 @@
+// K-PDF3 Web — PDF worker.
+//
+// mupdf (WASM) はすべてこの worker 内で動かす。画面側 (app.js) とは
+// メッセージでやり取りし、描画中も画面の操作が止まらないようにする。
+//
+// PDF はメモリに丸ごと読み込まない。File を FileReaderSync で必要な部分だけ
+// 読む Stream として mupdf に渡す (大きな記録 PDF をタブレットで開くため)。
+
+import * as mupdf from "../vendor/mupdf/mupdf.js";
+
+const BLOCK_SIZE = 1 << 20; // 1MB
+const MAX_BLOCKS = 48; // 読み込みキャッシュ上限 48MB
+
+/** File / Blob を部分読みする mupdf StreamHandle。 */
+class BlobStreamHandle {
+  constructor(blob) {
+    this.blob = blob;
+    this.size = blob.size;
+    this.reader = new FileReaderSync();
+    this.blocks = new Map(); // blockIndex -> Uint8Array (Map の挿入順を LRU に使う)
+  }
+  fileSize() {
+    return this.size;
+  }
+  _block(index) {
+    let b = this.blocks.get(index);
+    if (b) {
+      this.blocks.delete(index);
+      this.blocks.set(index, b);
+      return b;
+    }
+    const start = index * BLOCK_SIZE;
+    const end = Math.min(this.size, start + BLOCK_SIZE);
+    b = new Uint8Array(this.reader.readAsArrayBuffer(this.blob.slice(start, end)));
+    this.blocks.set(index, b);
+    if (this.blocks.size > MAX_BLOCKS) {
+      this.blocks.delete(this.blocks.keys().next().value);
+    }
+    return b;
+  }
+  read(memory, offset, length, position) {
+    if (position >= this.size) return 0;
+    const n = Math.min(length, this.size - position);
+    let done = 0;
+    while (done < n) {
+      const pos = position + done;
+      const index = Math.floor(pos / BLOCK_SIZE);
+      const inner = pos - index * BLOCK_SIZE;
+      const block = this._block(index);
+      const take = Math.min(n - done, block.length - inner);
+      if (take <= 0) break;
+      memory.set(block.subarray(inner, inner + take), offset + done);
+      done += take;
+    }
+    return done;
+  }
+  close() {
+    this.blocks.clear();
+  }
+}
+
+let doc = null;
+let docGeneration = 0; // 文書を開き直すたびに増やし、古い分割処理を止める
+let searchToken = 0;
+
+function closeDoc() {
+  docGeneration++;
+  searchToken++;
+  if (doc) {
+    try {
+      doc.destroy();
+    } catch {
+      /* ignore */
+    }
+    doc = null;
+  }
+}
+
+function pageSize(index) {
+  const page = doc.loadPage(index);
+  try {
+    const b = page.getBounds();
+    return [b[2] - b[0], b[3] - b[1]];
+  } finally {
+    page.destroy();
+  }
+}
+
+function convertOutline(items) {
+  if (!items) return [];
+  const out = [];
+  for (const it of items) {
+    let page = typeof it.page === "number" ? it.page : -1;
+    if (page < 0 && it.uri) {
+      try {
+        page = doc.resolveLink(it.uri);
+      } catch {
+        page = -1;
+      }
+    }
+    out.push({
+      title: (it.title || "").trim() || "(無題)",
+      page,
+      open: !!it.open,
+      down: convertOutline(it.down),
+    });
+  }
+  return out;
+}
+
+function describeDoc() {
+  const pageCount = doc.countPages();
+  let first = [595, 842];
+  if (pageCount > 0) {
+    try {
+      first = pageSize(0);
+    } catch {
+      /* 1 ページ目が壊れていても開く */
+    }
+  }
+  let outline = [];
+  let outlineError = null;
+  try {
+    outline = convertOutline(doc.loadOutline());
+  } catch (e) {
+    outlineError = String(e?.message || e);
+  }
+  return { pageCount, firstSize: first, outline, outlineError };
+}
+
+/** 全ページの寸法を少しずつ調べて画面側へ送る (描画要求を挟めるよう分割)。 */
+function streamPageSizes() {
+  const gen = docGeneration;
+  const total = doc.countPages();
+  let next = 0;
+  const step = () => {
+    if (gen !== docGeneration || !doc) return;
+    const start = next;
+    const t0 = performance.now();
+    const sizes = [];
+    while (next < total && performance.now() - t0 < 12) {
+      try {
+        const s = pageSize(next);
+        sizes.push(s[0], s[1]);
+      } catch {
+        sizes.push(0, 0); // 0 = 不明 (画面側は仮の寸法のまま)
+      }
+      next++;
+    }
+    const arr = new Float32Array(sizes);
+    self.postMessage({ type: "sizes", gen, start, sizes: arr, done: next >= total }, [arr.buffer]);
+    if (next < total) setTimeout(step, 0);
+  };
+  setTimeout(step, 0);
+}
+
+function renderPage(index, scale) {
+  const page = doc.loadPage(index);
+  let pixmap = null;
+  let device = null;
+  try {
+    const b = page.getBounds();
+    const matrix = [scale, 0, 0, scale, 0, 0];
+    const bbox = [
+      Math.floor(b[0] * scale),
+      Math.floor(b[1] * scale),
+      Math.ceil(b[2] * scale),
+      Math.ceil(b[3] * scale),
+    ];
+    // 白で塗った不透明 RGBA に直接描く (ImageData にそのまま渡せる)
+    pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, bbox, true);
+    pixmap.clear(255);
+    device = new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap);
+    page.run(device, matrix);
+    device.close();
+    const width = pixmap.getWidth();
+    const height = pixmap.getHeight();
+    const stride = pixmap.getStride();
+    const src = pixmap.getPixels();
+    let pixels;
+    if (stride === width * 4) {
+      pixels = new Uint8ClampedArray(src); // wasm ヒープからコピー
+    } else {
+      pixels = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        pixels.set(src.subarray(y * stride, y * stride + width * 4), y * width * 4);
+      }
+    }
+    return { width, height, pixels };
+  } finally {
+    device?.destroy?.();
+    pixmap?.destroy?.();
+    page.destroy();
+  }
+}
+
+function runSearch(id, query) {
+  const token = ++searchToken;
+  const gen = docGeneration;
+  const total = doc.countPages();
+  let next = 0;
+  let hitCount = 0;
+  const step = () => {
+    if (token !== searchToken || gen !== docGeneration || !doc) return;
+    const t0 = performance.now();
+    const results = [];
+    while (next < total && performance.now() - t0 < 20) {
+      let page = null;
+      try {
+        page = doc.loadPage(next);
+        const hits = page.search(query, 200);
+        if (hits && hits.length) {
+          const b = page.getBounds();
+          // ページ左上を原点にした矩形 [x, y, w, h] (pt) に直す
+          const rects = [];
+          for (const quads of hits) {
+            const group = [];
+            for (const q of quads) {
+              const xs = [q[0], q[2], q[4], q[6]];
+              const ys = [q[1], q[3], q[5], q[7]];
+              const x0 = Math.min(...xs);
+              const y0 = Math.min(...ys);
+              group.push([x0 - b[0], y0 - b[1], Math.max(...xs) - x0, Math.max(...ys) - y0]);
+            }
+            rects.push(group);
+          }
+          hitCount += rects.length;
+          results.push({ page: next, hits: rects });
+        }
+      } catch {
+        /* 壊れたページは飛ばす */
+      } finally {
+        page?.destroy();
+      }
+      next++;
+    }
+    self.postMessage({ type: "search", id, results, scanned: next, total, hitCount, done: next >= total });
+    if (next < total) setTimeout(step, 0);
+  };
+  setTimeout(step, 0);
+}
+
+const handlers = {
+  open({ file }) {
+    closeDoc();
+    const stream = new mupdf.Stream(new BlobStreamHandle(file));
+    doc = mupdf.Document.openDocument(stream, "application/pdf");
+    if (doc.needsPassword()) return { needsPassword: true };
+    const info = describeDoc();
+    streamPageSizes();
+    return { needsPassword: false, gen: docGeneration, ...info };
+  },
+  password({ password }) {
+    if (!doc) throw new Error("文書が開かれていません");
+    if (!doc.authenticatePassword(password)) return { ok: false };
+    const info = describeDoc();
+    streamPageSizes();
+    return { ok: true, gen: docGeneration, ...info };
+  },
+  close() {
+    closeDoc();
+    return {};
+  },
+  render({ page, scale }) {
+    if (!doc) throw new Error("文書が開かれていません");
+    const r = renderPage(page, scale);
+    return { result: { page, scale, width: r.width, height: r.height, pixels: r.pixels }, transfer: [r.pixels.buffer] };
+  },
+  search({ id, query }) {
+    if (!doc) throw new Error("文書が開かれていません");
+    runSearch(id, query);
+    return {};
+  },
+  cancelSearch() {
+    searchToken++;
+    return {};
+  },
+};
+
+self.onmessage = (ev) => {
+  const { reqId, cmd, args } = ev.data;
+  try {
+    const out = handlers[cmd](args || {});
+    if (out && out.transfer) {
+      self.postMessage({ type: "reply", reqId, ok: true, result: out.result }, out.transfer);
+    } else {
+      self.postMessage({ type: "reply", reqId, ok: true, result: out });
+    }
+  } catch (e) {
+    self.postMessage({ type: "reply", reqId, ok: false, error: String(e?.message || e) });
+  }
+};
+
+self.postMessage({ type: "ready" });

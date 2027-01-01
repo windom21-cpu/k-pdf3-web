@@ -1,0 +1,1269 @@
+// K-PDF3 Web — 閲覧版 (試作) の画面側。
+//
+// PDF の解析と描画は pdf-worker.js (mupdf) が行う。ここでは
+//   - 見えているページだけを並べる (仮想スクロール)
+//   - サムネイル / しおり / 検索のパネル
+//   - 拡大縮小 (ボタン・ピンチ・Ctrl+ホイール)
+// を受け持つ。編集機能は持たない。
+
+const $ = (id) => document.getElementById(id);
+
+const PT_TO_CSS = 96 / 72; // 100% 表示のときの 1pt あたり CSS px
+const GAP = 10;
+const PAD = 10;
+const COARSE = matchMedia("(pointer: coarse)").matches;
+const MAX_PAGE_PIXELS = COARSE ? 12e6 : 20e6; // 1 ページの描画ピクセル上限
+const MAX_CONTENT_HEIGHT = 14e6; // ブラウザの要素高さ上限への安全域
+const THUMB_CACHE_MAX = 300;
+const narrowQuery = matchMedia("(max-width: 899px)");
+
+const viewer = $("viewer");
+const content = $("content");
+const thumbScroll = $("thumb-scroll");
+const thumbContent = $("thumb-content");
+
+const state = {
+  doc: null, // { name, posKey, gen, pageCount, sizes, tops, totalH, contentW, sumH }
+  zoom: PT_TO_CSS, // 倍率指定時の倍率。「幅」「全体」のときは現在ページの倍率を写したもの
+  fitMode: "width", // "width" | "page" | "custom"
+  fitCap: 1,
+  current: 0,
+  pages: new Map(), // index -> { el, canvas, hitsEl, scale, failed }
+  rendering: false,
+  zoomSettleAt: 0,
+  thumbs: { boxW: 0, boxH: 0, cellH: 0, els: new Map(), cache: new Map(), failed: new Set() },
+  outlineRows: [],
+  search: null, // { id, query, hits: Map, list: [], cur, done, rows: Map }
+  tab: "thumbs",
+};
+
+// ---------------------------------------------------------------- worker
+
+const worker = new Worker(new URL("./pdf-worker.js", import.meta.url), { type: "module" });
+const pending = new Map();
+let reqSeq = 0;
+let readyResolve;
+let readyReject;
+const workerReady = new Promise((res, rej) => {
+  readyResolve = res;
+  readyReject = rej;
+});
+
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === "ready") return readyResolve();
+  if (m.type === "reply") {
+    const p = pending.get(m.reqId);
+    if (!p) return;
+    pending.delete(m.reqId);
+    if (m.ok) p.resolve(m.result);
+    else p.reject(new Error(m.error));
+    return;
+  }
+  if (m.type === "sizes") return onSizes(m);
+  if (m.type === "search") return onSearchResults(m);
+};
+worker.onerror = (e) => {
+  readyReject(new Error(e.message || "PDF エンジンを読み込めませんでした"));
+};
+
+async function call(cmd, args) {
+  await workerReady;
+  return new Promise((resolve, reject) => {
+    const reqId = ++reqSeq;
+    pending.set(reqId, { resolve, reject });
+    worker.postMessage({ reqId, cmd, args });
+  });
+}
+
+// ---------------------------------------------------------------- 小物
+
+let toastTimer = 0;
+function toast(msg, ms = 5000) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), ms);
+}
+
+function setBusy(on, text) {
+  if (text) $("busy-text").textContent = text;
+  $("busy").hidden = !on;
+}
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+function hashKey(s) {
+  // ファイル名そのものを端末に残さないため、短いハッシュにして使う
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 + c, 0x85ebca6b) ^ (h2 >>> 13);
+  }
+  return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
+}
+
+function loadPositions() {
+  try {
+    return JSON.parse(localStorage.getItem("kpdf3web.pos") || "{}");
+  } catch {
+    return {};
+  }
+}
+
+let savePosTimer = 0;
+function savePositionSoon() {
+  clearTimeout(savePosTimer);
+  savePosTimer = setTimeout(() => {
+    const d = state.doc;
+    if (!d) return;
+    try {
+      const all = loadPositions();
+      all[d.posKey] = [state.current, Date.now()];
+      const keys = Object.keys(all);
+      if (keys.length > 200) {
+        keys.sort((a, b) => all[a][1] - all[b][1]);
+        for (const k of keys.slice(0, keys.length - 200)) delete all[k];
+      }
+      localStorage.setItem("kpdf3web.pos", JSON.stringify(all));
+    } catch {
+      /* 保存できなくても閲覧は続ける */
+    }
+  }, 600);
+}
+
+// ---------------------------------------------------------------- 開く
+
+async function openFile(file, opts = {}) {
+  if (!file) return;
+  if (file.type !== "application/pdf" && !/\.pdf$/i.test(file.name || "")) {
+    toast("PDF ファイルを選んでください。");
+    return;
+  }
+  setBusy(true, "開いています…");
+  try {
+    closeDoc();
+    let info = await call("open", { file });
+    if (info.needsPassword) {
+      setBusy(false);
+      info = await askPassword();
+      if (!info) {
+        await call("close");
+        return;
+      }
+    }
+    if (!info.pageCount) {
+      await call("close");
+      toast("この PDF にはページがありません。");
+      return;
+    }
+    initDoc(file, info, opts);
+  } catch (e) {
+    closeDoc();
+    toast("この PDF を開けませんでした: " + (e?.message || e));
+  } finally {
+    setBusy(false);
+  }
+}
+
+function askPassword() {
+  const dlg = $("password-dialog");
+  const input = $("password-input");
+  const msg = $("password-msg");
+  msg.textContent = "この PDF を開くためのパスワードを入力してください。";
+  msg.classList.remove("error");
+  input.value = "";
+  return new Promise((resolve) => {
+    const form = $("password-form");
+    const cancelBtn = $("password-cancel");
+    const finish = (value) => {
+      form.removeEventListener("submit", onSubmit);
+      cancelBtn.removeEventListener("click", onCancel);
+      dlg.removeEventListener("cancel", onCancel);
+      dlg.close();
+      resolve(value);
+    };
+    const onCancel = (e) => {
+      e?.preventDefault();
+      finish(null);
+    };
+    const onSubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const r = await call("password", { password: input.value });
+        if (r.ok) return finish(r);
+        msg.textContent = "パスワードが違います。もう一度入力してください。";
+        msg.classList.add("error");
+        input.select();
+      } catch (err) {
+        finish(null);
+        toast("この PDF を開けませんでした: " + (err?.message || err));
+      }
+    };
+    form.addEventListener("submit", onSubmit);
+    cancelBtn.addEventListener("click", onCancel);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.showModal();
+    input.focus();
+  });
+}
+
+function closeDoc() {
+  for (const [i, p] of state.pages) removePage(i, p);
+  state.doc = null;
+  state.current = 0;
+  state.search = null;
+  state.outlineRows = [];
+  const th = state.thumbs;
+  th.els.clear();
+  th.cache.clear();
+  th.failed.clear();
+  thumbContent.textContent = "";
+  $("outline-scroll").textContent = "";
+  $("search-results").textContent = "";
+  $("search-status").textContent = "";
+  $("search-input").value = "";
+  $("btn-hit-prev").disabled = true;
+  $("btn-hit-next").disabled = true;
+  content.style.width = content.style.height = "";
+  document.body.classList.remove("has-doc");
+  document.title = "K-PDF3 Web";
+}
+
+function initDoc(file, info, opts) {
+  const n = info.pageCount;
+  const sizes = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    sizes[i * 2] = info.firstSize[0];
+    sizes[i * 2 + 1] = info.firstSize[1];
+  }
+  state.doc = {
+    name: file.name || "PDF",
+    posKey: hashKey(`${file.name}|${file.size}|${file.lastModified || 0}`),
+    gen: info.gen,
+    pageCount: n,
+    sizes,
+    tops: new Float64Array(n + 1),
+    totalH: 0,
+    contentW: 0,
+    sumH: 0,
+  };
+  document.body.classList.add("has-doc");
+  $("doc-title").textContent = state.doc.name;
+  $("doc-title").title = state.doc.name;
+  document.title = `${state.doc.name} — K-PDF3 Web`;
+  $("page-total").textContent = `/ ${n}`;
+
+  buildOutline(info.outline, info.outlineError);
+  if (!opts.tab && !narrowQuery.matches && info.outline.length && !localStorage.getItem("kpdf3web.tab")) {
+    setTab("outline");
+  }
+
+  state.fitMode = "width";
+  state.current = 0;
+  layout();
+
+  let start = 0;
+  if (Number.isInteger(opts.page)) start = opts.page;
+  else {
+    const saved = loadPositions()[state.doc.posKey];
+    if (saved) start = saved[0];
+  }
+  start = clamp(start, 0, n - 1);
+  state.current = -1;
+  viewer.scrollLeft = 0;
+  viewer.scrollTop = start === 0 ? 0 : state.doc.tops[start] - PAD / 2;
+  updateZoomLabel();
+  updateVisible();
+  layoutThumbs();
+  viewer.focus({ preventScroll: true });
+}
+
+// ---------------------------------------------------------------- 配置
+
+function pageW(i) {
+  return state.doc.sizes[i * 2];
+}
+function pageH(i) {
+  return state.doc.sizes[i * 2 + 1];
+}
+/**
+ * ページ i の表示倍率 (1pt あたり CSS px)。
+ * 「幅」「全体」のときはページごとに画面へ合わせる (A4 と A3 が混ざった記録でも
+ * どのページも横にはみ出さない)。倍率を指定したときは全ページ共通。
+ */
+function pageZoom(i) {
+  if (state.fitMode === "custom") return state.zoom;
+  const zw = (viewer.clientWidth - 2 * PAD) / pageW(i);
+  const z = state.fitMode === "width" ? zw : Math.min(zw, (viewer.clientHeight - 2 * PAD) / pageH(i));
+  return Math.max(z, 0.01) * state.fitCap;
+}
+function pageLeft(i) {
+  return (state.doc.contentW - pageW(i) * pageZoom(i)) / 2;
+}
+
+function pageAtY(y) {
+  const d = state.doc;
+  let lo = 0;
+  let hi = d.pageCount - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (d.tops[mid] <= y) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function clampZoom(z) {
+  const d = state.doc;
+  let max = 6 * PT_TO_CSS;
+  if (d && d.sumH > 0) max = Math.min(max, MAX_CONTENT_HEIGHT / d.sumH);
+  return clamp(z, Math.min(0.1 * PT_TO_CSS, max), max);
+}
+
+function layout() {
+  const d = state.doc;
+  const n = d.pageCount;
+  const fit = state.fitMode !== "custom";
+  state.fitCap = 1;
+  let y = 0;
+  let maxW = 0;
+  let sumH = 0;
+  for (let pass = 0; pass < 2; pass++) {
+    y = PAD;
+    maxW = 0;
+    sumH = 0;
+    for (let i = 0; i < n; i++) {
+      d.tops[i] = y;
+      const z = pageZoom(i);
+      y += d.sizes[i * 2 + 1] * z + GAP;
+      sumH += d.sizes[i * 2 + 1];
+      if (d.sizes[i * 2] * z > maxW) maxW = d.sizes[i * 2] * z;
+    }
+    // ページ数が非常に多いとき、全体の高さがブラウザの上限を超えないよう縮める
+    if (pass === 0 && fit && y > MAX_CONTENT_HEIGHT) state.fitCap = MAX_CONTENT_HEIGHT / y;
+    else break;
+  }
+  d.tops[n] = y;
+  d.totalH = y - GAP + PAD;
+  d.sumH = sumH;
+  d.contentW = Math.max(viewer.clientWidth, maxW + 2 * PAD);
+  if (fit) state.zoom = pageZoom(clamp(state.current, 0, n - 1));
+  content.style.width = d.contentW + "px";
+  content.style.height = d.totalH + "px";
+  for (const [i, p] of state.pages) placePage(i, p);
+}
+
+function placePage(i, p) {
+  const z = pageZoom(i);
+  const s = p.el.style;
+  s.left = pageLeft(i) + "px";
+  s.top = state.doc.tops[i] + "px";
+  s.width = pageW(i) * z + "px";
+  s.height = pageH(i) * z + "px";
+}
+
+/** 画面上の点 (viewer 左上からの vx, vy) が指している文書内の位置を覚える。 */
+function captureAnchor(vx, vy) {
+  const docX = viewer.scrollLeft + vx;
+  const docY = viewer.scrollTop + vy;
+  const i = pageAtY(docY);
+  const z = pageZoom(i);
+  return {
+    i,
+    fx: (docX - pageLeft(i)) / (pageW(i) * z),
+    fy: (docY - state.doc.tops[i]) / (pageH(i) * z),
+    vx,
+    vy,
+  };
+}
+
+function restoreAnchor(a) {
+  const z = pageZoom(a.i);
+  viewer.scrollLeft = pageLeft(a.i) + a.fx * pageW(a.i) * z - a.vx;
+  viewer.scrollTop = state.doc.tops[a.i] + a.fy * pageH(a.i) * z - a.vy;
+}
+
+function setZoom(newZoom, clientX, clientY, mode = "custom") {
+  if (!state.doc) return;
+  const rect = viewer.getBoundingClientRect();
+  const vx = clientX == null ? viewer.clientWidth / 2 : clientX - rect.left;
+  const vy = clientY == null ? (mode === "custom" ? viewer.clientHeight / 2 : 0) : clientY - rect.top;
+  const a = captureAnchor(vx, vy);
+  state.fitMode = mode;
+  if (mode === "custom") state.zoom = clampZoom(newZoom);
+  state.zoomSettleAt = performance.now() + 180;
+  layout();
+  restoreAnchor(a);
+  updateZoomLabel();
+  updateVisible();
+}
+
+function applyFit(mode) {
+  setZoom(0, null, null, mode);
+}
+
+function updateZoomLabel() {
+  const b = $("btn-fit");
+  if (state.fitMode === "width") b.textContent = "幅";
+  else if (state.fitMode === "page") b.textContent = "全体";
+  else b.textContent = Math.round((state.zoom / PT_TO_CSS) * 100) + "%";
+  b.classList.toggle("active", state.fitMode !== "custom");
+}
+
+function goToPage(i) {
+  const d = state.doc;
+  if (!d) return;
+  i = clamp(i, 0, d.pageCount - 1);
+  viewer.scrollTop = i === 0 ? 0 : d.tops[i] - PAD / 2;
+  updateVisible();
+}
+
+let resizeRaf = 0;
+function onViewerResize() {
+  cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    if (!state.doc || viewer.clientWidth === 0) return;
+    const a = captureAnchor(0, 0);
+    layout();
+    restoreAnchor(a);
+    updateVisible();
+    layoutThumbs();
+  });
+}
+
+/** worker から届くページ寸法を反映する (最初は全ページを 1 ページ目と同寸と仮定している)。 */
+function onSizes(m) {
+  const d = state.doc;
+  if (!d || m.gen !== d.gen) return;
+  let changed = false;
+  for (let k = 0; k < m.sizes.length / 2; k++) {
+    const i = m.start + k;
+    const w = m.sizes[k * 2];
+    const h = m.sizes[k * 2 + 1];
+    if (!(w > 0 && h > 0)) continue;
+    if (Math.abs(d.sizes[i * 2] - w) > 0.01 || Math.abs(d.sizes[i * 2 + 1] - h) > 0.01) {
+      d.sizes[i * 2] = w;
+      d.sizes[i * 2 + 1] = h;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  const a = captureAnchor(0, 0);
+  layout();
+  restoreAnchor(a);
+  updateVisible();
+}
+
+// ---------------------------------------------------------------- ページ表示
+
+function createPage(i) {
+  const el = document.createElement("div");
+  el.className = "page";
+  const no = document.createElement("div");
+  no.className = "page-no";
+  no.textContent = String(i + 1);
+  const hitsEl = document.createElement("div");
+  hitsEl.className = "hits";
+  el.append(no, hitsEl);
+  const p = { el, canvas: null, hitsEl, scale: 0, failed: 0 };
+  state.pages.set(i, p);
+  placePage(i, p);
+  renderHits(i, p);
+  content.appendChild(el);
+}
+
+function removePage(i, p) {
+  if (p.canvas) p.canvas.width = p.canvas.height = 0; // iOS でメモリを確実に返す
+  p.el.remove();
+  state.pages.delete(i);
+}
+
+function targetScale(i) {
+  let s = pageZoom(i) * Math.min(window.devicePixelRatio || 1, 3);
+  const area = pageW(i) * pageH(i) * s * s;
+  if (area > MAX_PAGE_PIXELS) s = Math.sqrt(MAX_PAGE_PIXELS / (pageW(i) * pageH(i)));
+  return s;
+}
+
+let visRaf = 0;
+function scheduleVisible() {
+  if (visRaf) return;
+  visRaf = requestAnimationFrame(() => {
+    visRaf = 0;
+    updateVisible();
+  });
+}
+
+function updateVisible() {
+  const d = state.doc;
+  if (!d) return;
+  const top = viewer.scrollTop;
+  const vh = viewer.clientHeight;
+  const over = vh * 0.75;
+  const first = pageAtY(top - over);
+  const last = pageAtY(top + vh + over);
+  for (const [i, p] of state.pages) if (i < first || i > last) removePage(i, p);
+  for (let i = first; i <= last; i++) if (!state.pages.has(i)) createPage(i);
+
+  const cur = pageAtY(top + vh * 0.4);
+  if (cur !== state.current) {
+    state.current = cur;
+    if (state.fitMode !== "custom") state.zoom = pageZoom(cur);
+    const input = $("page-input");
+    if (document.activeElement !== input) input.value = String(cur + 1);
+    $("btn-prev").disabled = cur <= 0;
+    $("btn-next").disabled = cur >= d.pageCount - 1;
+    updateThumbCurrent(true);
+    updateOutlineCurrent();
+    savePositionSoon();
+  }
+  pump();
+}
+
+// ---------------------------------------------------------------- 描画の順番待ち
+
+let settleTimer = 0;
+
+function pickTask() {
+  const d = state.doc;
+  const now = performance.now();
+  let best = null;
+  let bestDist = Infinity;
+  let waiting = false;
+  for (const [i, p] of state.pages) {
+    const t = targetScale(i);
+    if (p.failed === t) continue;
+    if (p.scale && Math.abs(p.scale - t) / t <= 0.02) continue;
+    if (p.scale && now < state.zoomSettleAt) {
+      waiting = true; // 拡大縮小の途中は、落ち着くまで描き直さない
+      continue;
+    }
+    const dist = Math.abs(i - state.current);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = { kind: "page", page: i, scale: t };
+    }
+  }
+  if (waiting) {
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(pump, Math.max(20, state.zoomSettleAt - now + 10));
+  }
+  if (best) return best;
+
+  const th = state.thumbs;
+  if (th.cellH && thumbScroll.clientWidth > 0) {
+    const center = (thumbScroll.scrollTop + thumbScroll.clientHeight / 2) / th.cellH;
+    for (const i of th.els.keys()) {
+      if (th.cache.has(i) || th.failed.has(i)) continue;
+      const dist = Math.abs(i + 0.5 - center);
+      if (dist < bestDist) {
+        bestDist = dist;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const scale = Math.min(th.boxW / pageW(i), th.boxH / pageH(i)) * dpr;
+        best = { kind: "thumb", page: i, scale };
+      }
+    }
+  }
+  return best && d ? best : null;
+}
+
+function pump() {
+  if (state.rendering || !state.doc) return;
+  const task = pickTask();
+  if (!task) return;
+  state.rendering = true;
+  const gen = state.doc.gen;
+  call("render", { page: task.page, scale: task.scale })
+    .then(
+      (r) => {
+        if (state.doc && state.doc.gen === gen) applyRender(task, r);
+      },
+      () => {
+        if (!state.doc || state.doc.gen !== gen) return;
+        if (task.kind === "page") {
+          const p = state.pages.get(task.page);
+          if (p) p.failed = task.scale;
+        } else state.thumbs.failed.add(task.page);
+      },
+    )
+    .finally(() => {
+      state.rendering = false;
+      pump();
+    });
+}
+
+function paint(canvas, r) {
+  canvas.width = r.width;
+  canvas.height = r.height;
+  canvas.getContext("2d").putImageData(new ImageData(r.pixels, r.width, r.height), 0, 0);
+}
+
+function applyRender(task, r) {
+  if (task.kind === "page") {
+    const p = state.pages.get(task.page);
+    if (!p) return;
+    if (!p.canvas) {
+      p.canvas = document.createElement("canvas");
+      p.el.insertBefore(p.canvas, p.hitsEl);
+    }
+    paint(p.canvas, r);
+    p.scale = task.scale;
+    p.el.classList.add("rendered");
+    return;
+  }
+  const th = state.thumbs;
+  const canvas = document.createElement("canvas");
+  paint(canvas, r);
+  th.cache.set(task.page, canvas);
+  if (th.cache.size > THUMB_CACHE_MAX) {
+    for (const k of th.cache.keys()) {
+      if (th.els.has(k)) continue;
+      th.cache.delete(k);
+      if (th.cache.size <= THUMB_CACHE_MAX) break;
+    }
+  }
+  const el = th.els.get(task.page);
+  if (el) fillThumb(task.page, el);
+}
+
+// ---------------------------------------------------------------- サムネイル
+
+function layoutThumbs() {
+  const d = state.doc;
+  const th = state.thumbs;
+  const paneW = thumbScroll.clientWidth;
+  if (!d || paneW === 0) return;
+  const boxW = Math.round(Math.min(150, paneW - 48));
+  if (boxW !== th.boxW) {
+    th.cache.clear(); // 大きさが変わったら描き直す
+    th.failed.clear();
+  }
+  th.boxW = boxW;
+  th.boxH = Math.round(boxW * 1.42);
+  th.cellH = th.boxH + 8 + 28;
+  for (const el of th.els.values()) el.remove();
+  th.els.clear();
+  thumbContent.style.height = d.pageCount * th.cellH + 8 + "px";
+  updateThumbs();
+  updateThumbCurrent(true);
+}
+
+function fitBox(w, h, boxW, boxH) {
+  const k = Math.min(boxW / w, boxH / h);
+  return [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
+}
+
+function fillThumb(i, el) {
+  const th = state.thumbs;
+  const box = el.firstChild;
+  box.textContent = "";
+  const canvas = th.cache.get(i);
+  if (canvas) {
+    const [w, h] = fitBox(canvas.width, canvas.height, th.boxW, th.boxH);
+    canvas.style.width = w + "px";
+    canvas.style.height = h + "px";
+    box.appendChild(canvas);
+  } else {
+    const blank = document.createElement("div");
+    blank.className = "thumb-blank";
+    const [w, h] = fitBox(pageW(i), pageH(i), th.boxW, th.boxH);
+    blank.style.width = w + "px";
+    blank.style.height = h + "px";
+    box.appendChild(blank);
+  }
+}
+
+function updateThumbs() {
+  const d = state.doc;
+  const th = state.thumbs;
+  if (!d || !th.cellH || thumbScroll.clientWidth === 0) return;
+  const top = thumbScroll.scrollTop;
+  const first = Math.max(0, Math.floor(top / th.cellH) - 2);
+  const last = Math.min(d.pageCount - 1, Math.ceil((top + thumbScroll.clientHeight) / th.cellH) + 2);
+  for (const [i, el] of th.els) {
+    if (i < first || i > last) {
+      el.remove();
+      th.els.delete(i);
+    }
+  }
+  for (let i = first; i <= last; i++) {
+    if (th.els.has(i)) continue;
+    const el = document.createElement("div");
+    el.className = "thumb" + (i === state.current ? " current" : "");
+    el.style.top = i * th.cellH + "px";
+    el.style.height = th.cellH + "px";
+    el.dataset.page = String(i);
+    const box = document.createElement("div");
+    box.className = "thumb-box";
+    box.style.width = th.boxW + "px";
+    box.style.height = th.boxH + "px";
+    const label = document.createElement("div");
+    label.className = "thumb-label";
+    label.textContent = String(i + 1);
+    el.append(box, label);
+    fillThumb(i, el);
+    th.els.set(i, el);
+    thumbContent.appendChild(el);
+  }
+  pump();
+}
+
+function updateThumbCurrent(reveal) {
+  const th = state.thumbs;
+  for (const [i, el] of th.els) el.classList.toggle("current", i === state.current);
+  if (!reveal || !th.cellH || thumbScroll.clientWidth === 0) return;
+  const y = state.current * th.cellH;
+  const top = thumbScroll.scrollTop;
+  const ch = thumbScroll.clientHeight;
+  if (y < top || y + th.cellH > top + ch) {
+    thumbScroll.scrollTop = y - ch / 2 + th.cellH / 2;
+    updateThumbs();
+  }
+}
+
+let thumbRaf = 0;
+thumbScroll.addEventListener(
+  "scroll",
+  () => {
+    if (thumbRaf) return;
+    thumbRaf = requestAnimationFrame(() => {
+      thumbRaf = 0;
+      updateThumbs();
+    });
+  },
+  { passive: true },
+);
+thumbContent.addEventListener("click", (e) => {
+  const el = e.target.closest(".thumb");
+  if (!el) return;
+  goToPage(Number(el.dataset.page));
+  closePanelIfOverlay();
+});
+
+// ---------------------------------------------------------------- しおり
+
+function buildOutline(items, error) {
+  const root = $("outline-scroll");
+  root.textContent = "";
+  state.outlineRows = [];
+  if (!items.length) {
+    const div = document.createElement("div");
+    div.className = "ol-empty";
+    div.textContent = error ? "しおりを読み取れませんでした。" : "この PDF にはしおりがありません。";
+    root.appendChild(div);
+    return;
+  }
+  const build = (list, parent, depth) => {
+    for (const it of list) {
+      const row = document.createElement("div");
+      row.className = "ol-row";
+      row.style.paddingLeft = depth * 14 + "px";
+      const toggle = document.createElement("button");
+      toggle.className = "ol-toggle" + (it.down.length ? "" : " leaf");
+      toggle.type = "button";
+      const btn = document.createElement("button");
+      btn.className = "ol-item";
+      btn.type = "button";
+      const title = document.createElement("span");
+      title.className = "ol-title";
+      title.textContent = it.title;
+      const pg = document.createElement("span");
+      pg.className = "ol-page";
+      pg.textContent = it.page >= 0 ? String(it.page + 1) : "";
+      btn.append(title, pg);
+      row.append(toggle, btn);
+      parent.appendChild(row);
+      if (it.page >= 0) {
+        btn.addEventListener("click", () => {
+          goToPage(it.page);
+          closePanelIfOverlay();
+        });
+        state.outlineRows.push({ row, page: it.page });
+      }
+      if (it.down.length) {
+        const kids = document.createElement("div");
+        kids.className = "ol-children" + (it.open ? "" : " collapsed");
+        toggle.textContent = it.open ? "▼" : "▶";
+        toggle.setAttribute("aria-label", "下位のしおりを開閉");
+        toggle.addEventListener("click", () => {
+          const collapsed = kids.classList.toggle("collapsed");
+          toggle.textContent = collapsed ? "▶" : "▼";
+        });
+        parent.appendChild(kids);
+        build(it.down, kids, depth + 1);
+      }
+    }
+  };
+  build(items, root, 0);
+  updateOutlineCurrent();
+}
+
+let outlineCurrentRow = null;
+function updateOutlineCurrent() {
+  let best = null;
+  for (const r of state.outlineRows) {
+    if (r.page <= state.current && (!best || r.page > best.page)) best = r;
+  }
+  const row = best ? best.row : null;
+  if (row === outlineCurrentRow) return;
+  outlineCurrentRow?.classList.remove("current");
+  row?.classList.add("current");
+  outlineCurrentRow = row;
+  if (row && state.tab === "outline" && row.offsetParent) {
+    const sc = $("outline-scroll");
+    const rt = row.offsetTop - sc.offsetTop;
+    if (rt < sc.scrollTop || rt + row.offsetHeight > sc.scrollTop + sc.clientHeight) {
+      sc.scrollTop = rt - sc.clientHeight / 2;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 検索
+
+let searchSeq = 0;
+
+function startSearch(query) {
+  query = query.trim();
+  const results = $("search-results");
+  results.textContent = "";
+  call("cancelSearch").catch(() => {});
+  const old = state.search;
+  state.search = null;
+  if (old) for (const [i, p] of state.pages) renderHits(i, p);
+  $("btn-hit-prev").disabled = true;
+  $("btn-hit-next").disabled = true;
+  if (!state.doc || !query) {
+    $("search-status").textContent = "";
+    return;
+  }
+  state.search = { id: ++searchSeq, query, hits: new Map(), list: [], cur: -1, done: false, rows: new Map() };
+  $("search-status").textContent = "検索中…";
+  call("search", { id: state.search.id, query }).catch((e) => toast("検索できませんでした: " + e.message));
+}
+
+function onSearchResults(m) {
+  const s = state.search;
+  if (!s || m.id !== s.id) return;
+  const results = $("search-results");
+  for (const r of m.results) {
+    s.hits.set(r.page, r.hits);
+    const firstIndex = s.list.length;
+    r.hits.forEach((_, k) => s.list.push({ page: r.page, k }));
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "sr-row";
+    const a = document.createElement("span");
+    a.textContent = `${r.page + 1} ページ`;
+    const b = document.createElement("span");
+    b.className = "sr-count";
+    b.textContent = `${r.hits.length} 件`;
+    row.append(a, b);
+    row.addEventListener("click", () => {
+      gotoHit(firstIndex);
+      closePanelIfOverlay();
+    });
+    results.appendChild(row);
+    s.rows.set(r.page, row);
+    const p = state.pages.get(r.page);
+    if (p) renderHits(r.page, p);
+  }
+  s.done = m.done;
+  if (s.done && !s.list.length) {
+    const div = document.createElement("div");
+    div.className = "sr-empty";
+    div.textContent = "一致する箇所はありません。スキャンしただけの PDF(文字情報なし)は検索できません。";
+    results.appendChild(div);
+  }
+  if (s.done && s.list.length && s.cur < 0) {
+    let k = s.list.findIndex((h) => h.page >= state.current);
+    if (k < 0) k = 0;
+    gotoHit(k);
+  }
+  updateSearchStatus(m);
+}
+
+function updateSearchStatus(m) {
+  const s = state.search;
+  if (!s) return;
+  let text = s.cur >= 0 ? `${s.cur + 1} / ${s.list.length} 件` : `${s.list.length} 件`;
+  if (!s.done && m) text += `(検索中 ${m.scanned}/${m.total} ページ)`;
+  $("search-status").textContent = text;
+  $("btn-hit-prev").disabled = $("btn-hit-next").disabled = s.list.length === 0;
+}
+
+function gotoHit(k) {
+  const s = state.search;
+  const d = state.doc;
+  if (!s || !d || !s.list.length) return;
+  k = ((k % s.list.length) + s.list.length) % s.list.length;
+  const prev = s.cur >= 0 ? s.list[s.cur] : null;
+  s.cur = k;
+  const h = s.list[k];
+  const rect = s.hits.get(h.page)[h.k][0];
+  const z = pageZoom(h.page);
+  viewer.scrollTop = Math.max(0, d.tops[h.page] + rect[1] * z - viewer.clientHeight * 0.3);
+  const x = pageLeft(h.page) + rect[0] * z;
+  if (x < viewer.scrollLeft || x + rect[2] * z > viewer.scrollLeft + viewer.clientWidth) {
+    viewer.scrollLeft = Math.max(0, x - viewer.clientWidth * 0.3);
+  }
+  updateVisible();
+  for (const pg of new Set([prev?.page, h.page])) {
+    const p = pg == null ? null : state.pages.get(pg);
+    if (p) renderHits(pg, p);
+  }
+  if (prev) s.rows.get(prev.page)?.classList.remove("current");
+  const row = s.rows.get(h.page);
+  if (row) {
+    row.classList.add("current");
+    row.scrollIntoView({ block: "nearest" });
+  }
+  updateSearchStatus(null);
+}
+
+function renderHits(i, p) {
+  p.hitsEl.textContent = "";
+  const s = state.search;
+  const groups = s?.hits.get(i);
+  if (!groups) return;
+  const w = pageW(i);
+  const h = pageH(i);
+  const cur = s.cur >= 0 ? s.list[s.cur] : null;
+  groups.forEach((group, k) => {
+    for (const r of group) {
+      const div = document.createElement("div");
+      div.className = "hit" + (cur && cur.page === i && cur.k === k ? " current" : "");
+      div.style.left = (r[0] / w) * 100 + "%";
+      div.style.top = (r[1] / h) * 100 + "%";
+      div.style.width = (r[2] / w) * 100 + "%";
+      div.style.height = (r[3] / h) * 100 + "%";
+      p.hitsEl.appendChild(div);
+    }
+  });
+}
+
+// ---------------------------------------------------------------- パネル
+
+function setPanelOpen(open) {
+  document.body.classList.toggle("panel-open", open);
+  $("backdrop").hidden = !(open && narrowQuery.matches);
+  $("btn-panel").classList.toggle("active", open);
+  if (!narrowQuery.matches) {
+    try {
+      localStorage.setItem("kpdf3web.panel", open ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }
+  if (open) {
+    layoutThumbs();
+    updateOutlineCurrent();
+  }
+}
+
+function closePanelIfOverlay() {
+  if (narrowQuery.matches) setPanelOpen(false);
+}
+
+function setTab(name, remember = false) {
+  state.tab = name;
+  for (const b of document.querySelectorAll(".panel-tab")) b.classList.toggle("active", b.dataset.tab === name);
+  for (const p of document.querySelectorAll(".pane")) p.hidden = p.dataset.pane !== name;
+  if (remember && name !== "search") {
+    try {
+      localStorage.setItem("kpdf3web.tab", name);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (name === "thumbs") layoutThumbs();
+  if (name === "outline") {
+    outlineCurrentRow?.classList.remove("current");
+    outlineCurrentRow = null;
+    updateOutlineCurrent();
+  }
+}
+
+function openSearch() {
+  if (!state.doc) return;
+  setPanelOpen(true);
+  setTab("search");
+  const input = $("search-input");
+  input.focus();
+  input.select();
+}
+
+// ---------------------------------------------------------------- 操作の受け付け
+
+$("btn-panel").addEventListener("click", () => setPanelOpen(!document.body.classList.contains("panel-open")));
+$("backdrop").addEventListener("click", () => setPanelOpen(false));
+for (const b of document.querySelectorAll(".panel-tab")) b.addEventListener("click", () => setTab(b.dataset.tab, true));
+narrowQuery.addEventListener("change", () => {
+  setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
+});
+
+const fileInput = $("file-input");
+const pickFile = () => {
+  fileInput.value = "";
+  fileInput.click();
+};
+$("btn-open").addEventListener("click", pickFile);
+$("btn-open-big").addEventListener("click", pickFile);
+fileInput.addEventListener("change", () => openFile(fileInput.files[0]));
+
+$("btn-prev").addEventListener("click", () => goToPage(state.current - 1));
+$("btn-next").addEventListener("click", () => goToPage(state.current + 1));
+$("btn-zoom-in").addEventListener("click", () => setZoom(state.zoom * 1.25));
+$("btn-zoom-out").addEventListener("click", () => setZoom(state.zoom / 1.25));
+$("btn-fit").addEventListener("click", () => applyFit(state.fitMode === "width" ? "page" : "width"));
+$("btn-search").addEventListener("click", openSearch);
+
+const pageInput = $("page-input");
+pageInput.addEventListener("focus", () => pageInput.select());
+pageInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") pageInput.blur();
+});
+const commitPageInput = () => {
+  // 全角数字で入力されても受け付ける
+  const text = pageInput.value.replace(/[\uFF10-\uFF19]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const n = parseInt(text, 10);
+  if (state.doc && Number.isFinite(n) && n - 1 !== state.current) goToPage(n - 1);
+  pageInput.value = state.doc ? String(state.current + 1) : "";
+};
+pageInput.addEventListener("change", commitPageInput);
+pageInput.addEventListener("blur", commitPageInput);
+
+$("search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $("search-input").value;
+  if (state.search && state.search.query === q.trim() && state.search.list.length) gotoHit(state.search.cur + 1);
+  else startSearch(q);
+});
+$("search-input").addEventListener("input", (e) => {
+  if (!e.target.value) startSearch("");
+});
+$("btn-hit-prev").addEventListener("click", () => gotoHit((state.search?.cur ?? 0) - 1));
+$("btn-hit-next").addEventListener("click", () => gotoHit((state.search?.cur ?? -1) + 1));
+
+viewer.addEventListener("scroll", scheduleVisible, { passive: true });
+new ResizeObserver(onViewerResize).observe(viewer);
+
+// Ctrl + ホイール / トラックパッドのピンチ
+viewer.addEventListener(
+  "wheel",
+  (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !state.doc) return;
+    e.preventDefault();
+    const dy = clamp(e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY, -100, 100);
+    setZoom(state.zoom * Math.exp(-dy * 0.0022), e.clientX, e.clientY);
+  },
+  { passive: false },
+);
+
+// 指 2 本のピンチ。動かしている間は拡大表示だけ行い、指を離したときに描き直す。
+let pinch = null;
+const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+
+viewer.addEventListener(
+  "touchstart",
+  (e) => {
+    if (!state.doc) return;
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      const rect = viewer.getBoundingClientRect();
+      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      pinch = { start: touchDist(e.touches), ratio: 1, cx, cy };
+      content.style.transformOrigin = `${viewer.scrollLeft + cx - rect.left}px ${viewer.scrollTop + cy - rect.top}px`;
+      tap = null;
+    } else if (e.touches.length === 1) {
+      const t = e.touches[0];
+      tapStart = { x: t.clientX, y: t.clientY, time: performance.now() };
+    }
+  },
+  { passive: false },
+);
+viewer.addEventListener(
+  "touchmove",
+  (e) => {
+    if (!pinch || e.touches.length !== 2) return;
+    e.preventDefault();
+    const want = (touchDist(e.touches) / pinch.start) * state.zoom;
+    pinch.ratio = clampZoom(want) / state.zoom;
+    content.style.transform = `scale(${pinch.ratio})`;
+  },
+  { passive: false },
+);
+const endPinch = (e) => {
+  if (pinch && e.touches.length < 2) {
+    const p = pinch;
+    pinch = null;
+    content.style.transform = "";
+    content.style.transformOrigin = "";
+    if (Math.abs(p.ratio - 1) > 0.01) {
+      setZoom(state.zoom * p.ratio, p.cx, p.cy);
+      state.zoomSettleAt = 0;
+      pump();
+    }
+    tapStart = null;
+    return;
+  }
+  // ダブルタップ: 幅に合わせる ⇔ 2 倍に拡大
+  if (e.type === "touchend" && tapStart && e.touches.length === 0 && state.doc) {
+    const t = e.changedTouches[0];
+    const now = performance.now();
+    const still = Math.hypot(t.clientX - tapStart.x, t.clientY - tapStart.y) < 12 && now - tapStart.time < 300;
+    if (still && tap && now - tap.time < 350 && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 40) {
+      e.preventDefault();
+      tap = null;
+      if (state.fitMode === "custom") applyFit("width");
+      else setZoom(state.zoom * 2, t.clientX, t.clientY);
+    } else {
+      tap = still ? { x: t.clientX, y: t.clientY, time: now } : null;
+    }
+    tapStart = null;
+  }
+};
+let tap = null;
+let tapStart = null;
+viewer.addEventListener("touchend", endPinch, { passive: false });
+viewer.addEventListener("touchcancel", endPinch, { passive: false });
+
+// Safari: ページ全体が拡大されるのを防ぐ。Mac のトラックパッドではこれで拡大縮小する。
+let gestureBase = 0;
+const isTouchDevice = "ontouchstart" in window;
+document.addEventListener("gesturestart", (e) => {
+  e.preventDefault();
+  gestureBase = state.zoom;
+});
+document.addEventListener("gesturechange", (e) => {
+  e.preventDefault();
+  if (!isTouchDevice && state.doc && gestureBase) setZoom(gestureBase * e.scale, e.clientX, e.clientY);
+});
+document.addEventListener("gestureend", (e) => e.preventDefault());
+
+// キーボード
+document.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === "o") {
+    e.preventDefault();
+    pickFile();
+    return;
+  }
+  if (!state.doc) return;
+  if (mod && key === "f") {
+    e.preventDefault();
+    openSearch();
+    return;
+  }
+  if (mod && (key === "+" || key === "=" || key === ";")) {
+    e.preventDefault();
+    setZoom(state.zoom * 1.25);
+    return;
+  }
+  if (mod && key === "-") {
+    e.preventDefault();
+    setZoom(state.zoom / 1.25);
+    return;
+  }
+  if (mod && key === "0") {
+    e.preventDefault();
+    applyFit("width");
+    return;
+  }
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || $("password-dialog").open) return;
+  if (key === "escape" && narrowQuery.matches) setPanelOpen(false);
+  else if (key === "arrowleft") goToPage(state.current - 1);
+  else if (key === "arrowright") goToPage(state.current + 1);
+  else if (key === "home") goToPage(0);
+  else if (key === "end") goToPage(state.doc.pageCount - 1);
+  else if (document.activeElement !== viewer && ["arrowup", "arrowdown", "pageup", "pagedown", " "].includes(key)) {
+    viewer.focus({ preventScroll: true }); // 次のキーから表示部がスクロールする
+  }
+});
+
+// ドラッグ & ドロップ
+let dragDepth = 0;
+const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+window.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  $("drop-overlay").hidden = false;
+});
+window.addEventListener("dragover", (e) => {
+  if (hasFiles(e)) e.preventDefault();
+});
+window.addEventListener("dragleave", (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $("drop-overlay").hidden = true;
+});
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $("drop-overlay").hidden = true;
+  openFile(e.dataTransfer.files[0]);
+});
+
+// アプリとして入れた場合に、PDF を「このアプリで開く」から受け取る (Chrome / Edge)
+if ("launchQueue" in window) {
+  window.launchQueue.setConsumer(async (params) => {
+    if (params.files?.length) openFile(await params.files[0].getFile());
+  });
+}
+
+// ---------------------------------------------------------------- 起動
+
+setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
+setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
+
+workerReady.catch((e) => toast("PDF エンジンを読み込めませんでした: " + e.message, 15000));
+
+// 同じ場所に置いた PDF を ?src= で開く (動作確認用)。&page= &tab= &q= も指定できる。
+{
+  const q = new URLSearchParams(location.search);
+  const src = q.get("src");
+  if (src) {
+    const url = new URL(src, location.href);
+    if (url.origin === location.origin) {
+      setBusy(true, "開いています…");
+      fetch(url)
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.blob();
+        })
+        .then(async (blob) => {
+          const name = decodeURIComponent(url.pathname.split("/").pop() || "PDF");
+          const page = parseInt(q.get("page") || "", 10);
+          const tab = q.get("tab");
+          await openFile(new File([blob], name, { type: "application/pdf" }), {
+            page: Number.isFinite(page) ? page - 1 : undefined,
+            tab,
+          });
+          if (tab && state.doc) {
+            setPanelOpen(true);
+            setTab(tab);
+          }
+          if (q.get("q") && state.doc) {
+            $("search-input").value = q.get("q");
+            startSearch(q.get("q"));
+          }
+        })
+        .catch((e) => {
+          setBusy(false);
+          toast("PDF を読み込めませんでした: " + e.message);
+        });
+    }
+  }
+}
+
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
