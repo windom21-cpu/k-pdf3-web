@@ -7,6 +7,7 @@
 // を受け持つ。編集機能は持たない。
 
 import * as edit from "./edit.js";
+import * as grid from "./grid.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -217,6 +218,7 @@ function askPassword() {
 
 function closeDoc() {
   edit.docClosed();
+  grid.docClosed();
   for (const [i, p] of state.pages) removePage(i, p);
   state.doc = null;
   state.current = 0;
@@ -296,6 +298,7 @@ function initDoc(file, info, opts) {
   updateVisible();
   layoutThumbs();
   viewer.focus({ preventScroll: true });
+  grid.docOpened();
   edit.docOpened();
 }
 
@@ -450,6 +453,7 @@ function onViewerResize() {
     restoreAnchor(a);
     updateVisible();
     layoutThumbs();
+    grid.resized();
   });
 }
 
@@ -541,6 +545,7 @@ function setOrder(order) {
   updateVisible();
   layoutThumbs();
   refreshOutlineNumbers();
+  grid.orderChanged();
   if (state.search) startSearch(state.search.query, true);
 }
 
@@ -641,6 +646,10 @@ function pickTask() {
   }
   if (best) return best;
 
+  // ページ一覧を開いている間は、その中のサムネイルを先に描く
+  const g = grid.pickTask();
+  if (g) return g;
+
   const th = state.thumbs;
   if (th.cellH && thumbScroll.clientWidth > 0) {
     const center = (thumbScroll.scrollTop + thumbScroll.clientHeight / 2) / th.cellH;
@@ -675,7 +684,8 @@ function pump() {
         if (task.kind === "page") {
           const p = state.pages.get(task.page);
           if (p) p.failed = task.scale;
-        } else state.thumbs.failed.add(task.key);
+        } else if (task.kind === "grid") grid.renderFailed(task);
+        else state.thumbs.failed.add(task.key);
       },
     )
     .finally(() => {
@@ -707,6 +717,7 @@ function applyRender(task, r) {
   const th = state.thumbs;
   const canvas = document.createElement("canvas");
   paint(canvas, r);
+  if (task.kind === "grid") return grid.applyRender(task, canvas);
   th.cache.set(task.key, canvas);
   if (th.cache.size > THUMB_CACHE_MAX) {
     const shown = new Set([...th.els.keys()].map(pageKey));
@@ -834,28 +845,34 @@ thumbContent.addEventListener("click", (e) => {
   const el = e.target.closest(".thumb");
   if (!el) return;
   const i = Number(el.dataset.page);
-  if (edit.canEdit) {
-    // ページ操作の対象を選ぶ: クリックで 1 枚、Ctrl(⌘)+クリックで追加、Shift+クリックで範囲
-    const id = pageId(i);
-    if (e.shiftKey && state.selAnchor != null && displayOf(state.selAnchor) >= 0) {
-      const a = displayOf(state.selAnchor);
-      state.sel = new Set();
-      for (let k = Math.min(a, i); k <= Math.max(a, i); k++) state.sel.add(pageId(k));
-    } else if (e.ctrlKey || e.metaKey) {
-      if (state.sel.has(id)) state.sel.delete(id);
-      else state.sel.add(id);
-      state.selAnchor = id;
-    } else {
-      state.sel = new Set([id]);
-      state.selAnchor = id;
-    }
-    updateThumbCurrent(false);
-    edit.selectionChanged();
-    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-  }
+  if (edit.canEdit && selectByClick(i, e)) return;
   goToPage(i);
   closePanelIfOverlay();
 });
+
+/**
+ * ページ操作の対象を選ぶ: クリックで 1 枚、Ctrl(⌘)+クリックで追加、Shift+クリックで範囲。
+ * 左のサムネイル欄とページ一覧で共通。追加・範囲の選択だったときは true を返す。
+ */
+function selectByClick(i, e) {
+  const id = pageId(i);
+  if (e.shiftKey && state.selAnchor != null && displayOf(state.selAnchor) >= 0) {
+    const a = displayOf(state.selAnchor);
+    state.sel = new Set();
+    for (let k = Math.min(a, i); k <= Math.max(a, i); k++) state.sel.add(pageId(k));
+  } else if (e.ctrlKey || e.metaKey) {
+    if (state.sel.has(id)) state.sel.delete(id);
+    else state.sel.add(id);
+    state.selAnchor = id;
+  } else {
+    state.sel = new Set([id]);
+    state.selAnchor = id;
+  }
+  updateThumbCurrent(false);
+  edit.selectionChanged();
+  grid.selectionChanged();
+  return !!(e.shiftKey || e.ctrlKey || e.metaKey);
+}
 
 // ---------------------------------------------------------------- しおり
 
@@ -1322,6 +1339,11 @@ document.addEventListener("keydown", (e) => {
   }
   const tag = document.activeElement?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || $("password-dialog").open) return;
+  if (grid.isOpen()) {
+    // 一覧を開いている間は、表示側のキー操作 (ページ送りなど) を止める
+    if (key === "escape") grid.setOpen(false);
+    return;
+  }
   if (key === "escape" && narrowQuery.matches) setPanelOpen(false);
   else if (key === "arrowleft") goToPage(state.current - 1);
   else if (key === "arrowright") goToPage(state.current + 1);
@@ -1367,6 +1389,7 @@ if ("launchQueue" in window) {
 // ---------------------------------------------------------------- 起動
 
 edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
+grid.init({ state, pageW, pageH, pageId, pageKey, displayOf, goToPage, pump, toast, selectByClick });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
 

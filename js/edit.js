@@ -1047,7 +1047,7 @@ function validOrder(order, srcCount) {
 }
 
 /** 操作の対象: サムネイルで選んだページ。選んでいなければ、いま見ているページ。画面の順に並べて返す。 */
-function targetIds() {
+export function targetIds() {
   const d = api.state.doc;
   const sel = api.state.sel;
   if (sel.size) return d.order.filter((e) => sel.has(e.id)).map((e) => e.id);
@@ -1111,6 +1111,8 @@ function movePagesTo(ids, index) {
   mutate(() => api.setOrder(rest));
   api.goToPage(api.displayOf(moving[0].id));
 }
+
+export const movePages = (ids, index) => movePagesTo(ids, index);
 
 function movePagesBy(step) {
   const d = api.state.doc;
@@ -1256,15 +1258,57 @@ async function save() {
 
   api.setBusy(true, "保存しています…");
   try {
+    const { bytes, redactCount } = await exportPdf(api.getOrder());
+    const blob = new Blob([bytes], { type: "application/pdf" });
+
+    if (handle) {
+      const w = await handle.createWritable();
+      await w.write(blob);
+      await w.close();
+      api.toast(`保存しました: ${handle.name}` + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
+      // 開いている PDF 自身に上書きした場合は、読み取り元が変わるので開き直す
+      let readable = true;
+      try {
+        await d.file.slice(0, 1).arrayBuffer();
+      } catch {
+        readable = false;
+      }
+      if (!readable) api.openFile(await handle.getFile());
+    } else {
+      download(blob, d.name);
+      api.toast("書き込み済みの PDF をダウンロードしました。" + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
+    }
+  } catch (e) {
+    api.toast("保存できませんでした: " + (e?.message || e), 9000);
+  } finally {
+    api.setBusy(false);
+  }
+}
+
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+/**
+ * order = [{ id, rot }] のページだけで PDF を作る (書き込み・墨消し・回転を反映)。
+ * 全体の保存にも、パートごとの分割保存にも使う。
+ */
+async function exportPdf(order) {
+  {
     await loadAssets();
+    const indexOfId = new Map(order.map((e, i) => [e.id, i]));
     const items = [];
     const images = []; // 同じ画像スタンプを何回押しても、PDF に入れる画像は 1 つ
     const imageIndex = new Map();
     const canvas = document.createElement("canvas");
     let redactCount = 0;
     for (const ov of overlays) {
-      const at = disp(ov);
-      if (at < 0) continue; // 削除したページの書き込み
+      const at = indexOfId.get(ov.page) ?? -1;
+      if (at < 0) continue; // 削除したページ・このパートに入らないページの書き込み
       let img;
       if (ov.type === "redaction") {
         redactCount++;
@@ -1289,34 +1333,73 @@ async function save() {
       items.push({ page: at, x: ov.x, y: ov.y, w: ov.w, h: ov.h, img });
     }
     canvas.width = canvas.height = 0;
-    const r = await api.call("export", { items, images, pages: api.getOrder() }, images);
-    const blob = new Blob([r.bytes], { type: "application/pdf" });
+    const r = await api.call("export", { items, images, pages: order }, images);
+    return { bytes: r.bytes, redactCount };
+  }
+}
 
-    if (handle) {
-      const w = await handle.createWritable();
-      await w.write(blob);
-      await w.close();
-      api.toast(`保存しました: ${handle.name}` + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
-      // 開いている PDF 自身に上書きした場合は、読み取り元が変わるので開き直す
-      let readable = true;
-      try {
-        await d.file.slice(0, 1).arrayBuffer();
-      } catch {
-        readable = false;
-      }
-      if (!readable) api.openFile(await handle.getFile());
-    } else {
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = d.name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      api.toast("書き込み済みの PDF をダウンロードしました。" + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
+/**
+ * 分割保存: parts = [{ name, order }] をそれぞれ別の PDF として保存する。
+ * フォルダを選べるブラウザ (Chrome / Edge) ではそのフォルダへ、そうでなければ順にダウンロードする。
+ * 開いている PDF と作業中の内容は変えない。
+ */
+export async function splitSave(parts) {
+  commitEditing();
+  const d = api.state.doc;
+  if (!d || !parts.length) return;
+
+  let dir = null;
+  if (window.showDirectoryPicker) {
+    try {
+      dir = await window.showDirectoryPicker({ mode: "readwrite" });
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      dir = null;
     }
+  }
+
+  const saved = [];
+  let redactTotal = 0;
+  try {
+    for (let k = 0; k < parts.length; k++) {
+      api.setBusy(true, `分割して保存しています… ${k + 1} / ${parts.length}`);
+      const { bytes, redactCount } = await exportPdf(parts[k].order);
+      redactTotal += redactCount;
+      const blob = new Blob([bytes], { type: "application/pdf" });
+      let name = parts[k].name;
+      if (dir) {
+        // 同じ名前のファイルが既にあれば、上書きせず番号を付ける
+        const stem = name.replace(/\.pdf$/i, "");
+        for (let n = 2; await exists(dir, name); n++) name = `${stem} (${n}).pdf`;
+        const handle = await dir.getFileHandle(name, { create: true });
+        const w = await handle.createWritable();
+        await w.write(blob);
+        await w.close();
+      } else {
+        download(blob, name);
+        await new Promise((r) => setTimeout(r, 500)); // 続けて出すとブラウザが取りこぼすことがある
+      }
+      saved.push(name);
+    }
+    api.toast(
+      (dir ? `${saved.length} 個の PDF を「${dir.name}」に保存しました。` : `${saved.length} 個の PDF をダウンロードしました。`) +
+        (redactTotal ? `(墨消し ${redactTotal} か所の中身を削除済み)` : ""),
+      8000,
+    );
   } catch (e) {
-    api.toast("保存できませんでした: " + (e?.message || e), 9000);
+    api.toast(`分割保存が途中で止まりました(${saved.length} / ${parts.length} 個は保存済み): ` + (e?.message || e), 10000);
   } finally {
     api.setBusy(false);
+  }
+}
+
+async function exists(dir, name) {
+  try {
+    await dir.getFileHandle(name);
+    return true;
+  } catch (e) {
+    if (e.name === "NotFoundError") return false;
+    throw e;
   }
 }
 

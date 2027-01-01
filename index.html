@@ -43,6 +43,8 @@
     </button>
   </div>
 
+  <button id="btn-grid" class="tb-btn tb-text" title="ページ一覧(サムネイルを並べて表示。PC ではページの整理と分割保存)" disabled>一覧</button>
+
   <div class="tb-group" id="edit-group">
     <button id="btn-text" class="tb-btn tb-text" title="文字を入れる(ページ上の入れたい場所をクリック)">文字</button>
     <button id="btn-stamp" class="tb-btn tb-text" title="スタンプを押す(日付・定型・画像)">スタンプ</button>
@@ -171,6 +173,30 @@
 
     <div id="drop-overlay" hidden><div>ここに PDF を放して開く</div></div>
   </main>
+
+  <section id="grid" hidden aria-label="ページ一覧">
+    <header id="grid-head">
+      <strong>ページ一覧</strong>
+      <div id="grid-ops" class="grid-edit-only">
+        <button class="tb-btn" data-op="op-rot-left"></button>
+        <button class="tb-btn" data-op="op-rot-right"></button>
+        <button class="tb-btn" data-op="op-delete"></button>
+        <button class="tb-btn" data-op="op-insert"></button>
+      </div>
+      <span id="grid-hint" class="grid-edit-only">クリックで選択 / ダブルクリックで開く / ドラッグで並べ替え</span>
+      <div class="tb-spacer"></div>
+      <label id="grid-size-label">大きさ <input id="grid-size" type="range" min="80" max="320" step="10" value="160"></label>
+      <button id="grid-close" class="tb-btn tb-text">閉じる</button>
+    </header>
+    <div id="grid-flow"><div id="grid-content"></div></div>
+    <footer id="grid-foot" class="grid-edit-only">
+      <span id="grid-split-note"></span>
+      <div class="tb-spacer"></div>
+      <label><input id="grid-date" type="checkbox"> 日付(<span id="grid-date-preview"></span>)を頭に付ける</label>
+      <button id="grid-split-clear" class="tb-btn tb-text">区切りを消す</button>
+      <button id="grid-split-save" class="tb-btn tb-text primary" disabled>パートごとに保存</button>
+    </footer>
+  </section>
 </div>
 
 <div id="stamp-pop" hidden>
