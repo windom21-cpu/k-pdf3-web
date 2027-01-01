@@ -60,6 +60,9 @@ class BlobStreamHandle {
 }
 
 let doc = null;
+// 挿入した別の PDF。ページ番号は「通し番号」で扱う:
+//   0 .. (本体のページ数 - 1) が本体、その後ろに挿入した PDF のページが順に続く。
+let extras = []; // [{ doc, file, start, count }]
 let currentFile = null; // 保存時に、表示用とは別にもう一度開くため
 let currentPassword = null;
 let docGeneration = 0; // 文書を開き直すたびに増やし、古い分割処理を止める
@@ -68,6 +71,14 @@ let searchToken = 0;
 function closeDoc() {
   docGeneration++;
   searchToken++;
+  for (const x of extras) {
+    try {
+      x.doc.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+  extras = [];
   if (doc) {
     try {
       doc.destroy();
@@ -78,8 +89,17 @@ function closeDoc() {
   }
 }
 
+/** 通し番号のページを読み込む (本体か、挿入した PDF か)。 */
+function loadAny(id) {
+  for (const x of extras) {
+    if (id >= x.start && id < x.start + x.count) return x.doc.loadPage(id - x.start);
+  }
+  return doc.loadPage(id);
+}
+const totalPages = () => (extras.length ? extras[extras.length - 1].start + extras[extras.length - 1].count : doc.countPages());
+
 function pageSize(index) {
-  const page = doc.loadPage(index);
+  const page = loadAny(index);
   try {
     const b = page.getBounds();
     return [b[2] - b[0], b[3] - b[1]];
@@ -157,7 +177,7 @@ function streamPageSizes() {
 }
 
 function renderPage(index, scale, rotate) {
-  const page = doc.loadPage(index);
+  const page = loadAny(index);
   let pixmap = null;
   let device = null;
   try {
@@ -237,8 +257,27 @@ function exportWithOverlays(items, images, pages) {
     const pdf = out.asPDF();
     if (!pdf) throw new Error("PDF ではないため保存できません");
 
-    const total = pdf.countPages();
-    pages ??= Array.from({ length: total }, (_, i) => ({ id: i, rot: 0 }));
+    const mainCount = pdf.countPages();
+    pages ??= Array.from({ length: mainCount }, (_, i) => ({ id: i, rot: 0 }));
+
+    // 0. 挿入した PDF のうち、使われているページを末尾に取り込む。
+    //    以後 pages の id は「保存する PDF の中でのページ番号」に読み替える。
+    const used = new Set(pages.map((p) => p.id));
+    const indexOf = new Map();
+    let grafted = 0;
+    for (const x of extras) {
+      const src = x.doc.asPDF();
+      for (let j = 0; j < x.count; j++) {
+        if (!used.has(x.start + j)) continue;
+        pdf.graftPage(-1, src, j);
+        indexOf.set(x.start + j, mainCount + grafted++);
+      }
+    }
+    pages = pages.map((p) => ({ id: indexOf.get(p.id) ?? p.id, rot: p.rot }));
+    for (const p of pages) {
+      if (!(p.id >= 0 && p.id < mainCount + grafted)) throw new Error("ページの並びが文書と合いません");
+    }
+    const total = mainCount + grafted;
     const reordered = pages.length !== total || pages.some((p, i) => p.id !== i);
 
     // 1. 回転。先にページの /Rotate を書き換えておくと、この後の書き込みは
@@ -361,7 +400,7 @@ function exportWithOverlays(items, images, pages) {
 function runSearch(id, query) {
   const token = ++searchToken;
   const gen = docGeneration;
-  const total = doc.countPages();
+  const total = totalPages();
   let next = 0;
   let hitCount = 0;
   const step = () => {
@@ -371,7 +410,7 @@ function runSearch(id, query) {
     while (next < total && performance.now() - t0 < 20) {
       let page = null;
       try {
-        page = doc.loadPage(next);
+        page = loadAny(next);
         const hits = page.search(query, 200);
         if (hits && hits.length) {
           const b = page.getBounds();
@@ -427,6 +466,41 @@ const handlers = {
   close() {
     closeDoc();
     return {};
+  },
+  /** 別の PDF を挿入用に開く。ページは通し番号の末尾に続く。 */
+  addSource({ file }) {
+    if (!doc) throw new Error("文書が開かれていません");
+    const stream = new mupdf.Stream(new BlobStreamHandle(file));
+    let d;
+    try {
+      d = mupdf.Document.openDocument(stream, "application/pdf");
+    } catch {
+      throw new Error("PDF として読み込めませんでした");
+    }
+    try {
+      if (d.needsPassword()) throw new Error("パスワード付きの PDF は挿入できません");
+      if (!d.asPDF()) throw new Error("PDF ではありません");
+      const count = d.countPages();
+      if (!count) throw new Error("ページがありません");
+      const start = totalPages();
+      const x = { doc: d, file, start, count };
+      extras.push(x);
+      const sizes = new Float32Array(count * 2);
+      for (let j = 0; j < count; j++) {
+        let s = [595, 842];
+        try {
+          s = pageSize(start + j);
+        } catch {
+          /* 壊れたページは仮の寸法 */
+        }
+        sizes[j * 2] = s[0];
+        sizes[j * 2 + 1] = s[1];
+      }
+      return { result: { start, count, sizes }, transfer: [sizes.buffer] };
+    } catch (e) {
+      if (!extras.some((x) => x.doc === d)) d.destroy();
+      throw e;
+    }
   },
   render({ page, scale, rotate }) {
     if (!doc) throw new Error("文書が開かれていません");

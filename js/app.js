@@ -255,7 +255,8 @@ function initDoc(file, info, opts) {
     // ページ操作 (回転・削除・並べ替え) のための対応表。
     //   order[i] = { id, rot } : 画面の i 番目に出すのは元の PDF の id ページ目、rot は追加の回転 (0/90/180/270)
     //   srcSizes は元の PDF の寸法、sizes は画面に出す順・回転後の寸法。
-    srcCount: n,
+    mainCount: n, // 開いた PDF 自体のページ数
+    srcCount: n, // 挿入した PDF も含めた通し番号の総数
     srcSizes: sizes.slice(),
     order: Array.from({ length: n }, (_, i) => ({ id: i, rot: 0 })),
     idToDisp: new Map(Array.from({ length: n }, (_, i) => [i, i])),
@@ -480,6 +481,10 @@ function onSizes(m) {
 
 function rebuildSizes() {
   const d = state.doc;
+  if (d.order.length * 2 > d.sizes.length) {
+    d.sizes = new Float32Array(d.order.length * 2);
+    d.tops = new Float64Array(d.order.length + 1);
+  }
   d.order.forEach((e, i) => {
     const w = d.srcSizes[e.id * 2];
     const h = d.srcSizes[e.id * 2 + 1];
@@ -487,6 +492,19 @@ function rebuildSizes() {
     d.sizes[i * 2] = swap ? h : w;
     d.sizes[i * 2 + 1] = swap ? w : h;
   });
+}
+
+/** 別の PDF を挿入用に読み込む。返り値 { start, count } は通し番号での範囲。 */
+async function addSource(file) {
+  const d = state.doc;
+  const r = await call("addSource", { file });
+  if (state.doc !== d) throw new Error("文書が切り替わりました");
+  const grown = new Float32Array((r.start + r.count) * 2);
+  grown.set(d.srcSizes.subarray(0, r.start * 2));
+  grown.set(r.sizes, r.start * 2);
+  d.srcSizes = grown;
+  d.srcCount = r.start + r.count;
+  return { start: r.start, count: r.count };
 }
 
 const pageId = (i) => state.doc.order[i].id;
@@ -523,7 +541,7 @@ function setOrder(order) {
   updateVisible();
   layoutThumbs();
   refreshOutlineNumbers();
-  if (state.search) startSearch(state.search.query);
+  if (state.search) startSearch(state.search.query, true);
 }
 
 // ---------------------------------------------------------------- ページ表示
@@ -940,7 +958,7 @@ function updateOutlineCurrent() {
 
 let searchSeq = 0;
 
-function startSearch(query) {
+function startSearch(query, quiet = false) {
   query = query.trim();
   const results = $("search-results");
   results.textContent = "";
@@ -954,7 +972,7 @@ function startSearch(query) {
     $("search-status").textContent = "";
     return;
   }
-  state.search = { id: ++searchSeq, query, hits: new Map(), list: [], cur: -1, done: false, rows: new Map() };
+  state.search = { id: ++searchSeq, query, hits: new Map(), list: [], cur: -1, done: false, rows: new Map(), quiet };
   $("search-status").textContent = "検索中…";
   call("search", { id: state.search.id, query }).catch((e) => toast("検索できませんでした: " + e.message));
 }
@@ -1004,7 +1022,8 @@ function onSearchResults(m) {
     div.textContent = "一致する箇所はありません。スキャンしただけの PDF(文字情報なし)は検索できません。";
     results.appendChild(div);
   }
-  if (s.done && s.list.length && s.cur < 0) {
+  // quiet = ページ操作に伴う検索のやり直し。表示位置は動かさない
+  if (s.done && s.list.length && s.cur < 0 && !s.quiet) {
     let k = s.list.findIndex((h) => h.page >= state.current);
     if (k < 0) k = 0;
     gotoHit(k);
@@ -1347,7 +1366,7 @@ if ("launchQueue" in window) {
 
 // ---------------------------------------------------------------- 起動
 
-edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent });
+edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
 

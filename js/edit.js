@@ -105,6 +105,7 @@ function presetSpec(p) {
 let api = null;
 let overlays = [];
 let docKey = null;
+let sources = []; // 挿入した PDF [{ name, file, start, count }] (読み込んだ順。再読み込み後の復元に使う)
 let selectedId = null;
 let editing = null; // { ov, textarea, before, isNew }
 let tool = "select"; // "select" | "text" | "stamp" | "redact"
@@ -315,10 +316,13 @@ function persistSoon() {
   const key = docKey;
   const data = JSON.stringify(overlays);
   const order = orderChanged() ? api.getOrder() : null;
+  // 挿入した PDF は、いまの並びで使っているときだけ一緒に保管する
+  const mainCount = api.state.doc.mainCount;
+  const keep = order && order.some((e) => e.id >= mainCount) ? sources.map((x) => ({ ...x })) : [];
   persistTimer = setTimeout(async () => {
     try {
       if (data === "[]" && !order) await idb("work", "readwrite", (s) => s.delete(key));
-      else await idb("work", "readwrite", (s) => s.put({ overlays: JSON.parse(data), order, updated: Date.now() }, key));
+      else await idb("work", "readwrite", (s) => s.put({ overlays: JSON.parse(data), order, sources: keep, updated: Date.now() }, key));
     } catch {
       if (!persistFailed) {
         persistFailed = true;
@@ -1028,7 +1032,7 @@ function onPointerUp(e) {
 function orderChanged() {
   const d = api.state.doc;
   if (!d) return false;
-  return d.order.length !== d.srcCount || d.order.some((e, i) => e.id !== i || e.rot !== 0);
+  return d.order.length !== d.mainCount || d.order.some((e, i) => e.id !== i || e.rot !== 0);
 }
 
 function validOrder(order, srcCount) {
@@ -1116,6 +1120,47 @@ function movePagesBy(step) {
   const last = api.displayOf(ids[ids.length - 1]);
   if (step < 0 && first > 0) movePagesTo(ids, first - 1);
   else if (step > 0 && last < d.order.length - 1) movePagesTo(ids, last + 2);
+}
+
+/** 別の PDF のページを、選んでいるページ (なければ表示中のページ) の後ろに挿入する。 */
+async function insertPdfs(files) {
+  const d = api.state.doc;
+  if (!d || !files.length) return;
+  commitEditing();
+  const ids = targetIds();
+  const after = api.displayOf(ids[ids.length - 1]);
+  const added = [];
+  const failed = [];
+  api.setBusy?.(true, "挿入しています…");
+  try {
+    for (const file of files) {
+      try {
+        const r = await api.addSource(file);
+        sources.push({ name: file.name, file, start: r.start, count: r.count });
+        for (let j = 0; j < r.count; j++) added.push({ id: r.start + j, rot: 0 });
+      } catch (e) {
+        failed.push(`${file.name}(${e?.message || e})`);
+      }
+      if (api.state.doc !== d) return;
+    }
+  } finally {
+    api.setBusy?.(false);
+  }
+  if (added.length) {
+    mutate(() => {
+      const order = api.getOrder();
+      order.splice(after + 1, 0, ...added);
+      api.state.sel = new Set(added.map((e) => e.id));
+      api.state.selAnchor = added[0].id;
+      api.setOrder(order);
+    });
+    api.goToPage(api.displayOf(added[0].id));
+    api.updateThumbCurrent(true);
+  }
+  const msg = [];
+  if (added.length) msg.push(`${after + 1} ページ目の後ろに ${added.length} ページを挿入しました。`);
+  if (failed.length) msg.push(`挿入できなかったファイル: ${failed.join("、")}`);
+  api.toast(msg.join(" "), failed.length ? 9000 : 4000);
 }
 
 function updatePageOps() {
@@ -1282,6 +1327,7 @@ export async function docOpened() {
   const d = api.state.doc;
   docKey = d.posKey;
   overlays = [];
+  sources = [];
   selectedId = null;
   undoStack = [];
   redoStack = [];
@@ -1295,7 +1341,21 @@ export async function docOpened() {
     saved = null;
   }
   if (!api.state.doc || api.state.doc.gen !== gen) return;
-  const savedOrder = validOrder(saved?.order, d.srcCount) ? saved.order : null;
+  // 挿入していた PDF を同じ順で読み込み直す (通し番号が前回と同じになる)
+  let sourcesOk = true;
+  for (const x of saved?.sources || []) {
+    try {
+      const r = await api.addSource(x.file);
+      if (r.start !== x.start || r.count !== x.count) throw new Error("mismatch");
+      sources.push({ name: x.name, file: x.file, start: r.start, count: r.count });
+    } catch {
+      sourcesOk = false;
+      break;
+    }
+    if (!api.state.doc || api.state.doc.gen !== gen) return;
+  }
+  if (!sourcesOk) api.toast("前回挿入した PDF を読み込み直せなかったため、ページの並びは復元していません。", 8000);
+  const savedOrder = sourcesOk && validOrder(saved?.order, d.srcCount) ? saved.order : null;
   if (saved?.overlays?.length || savedOrder) {
     overlays = (saved.overlays || []).filter((o) => o.page < d.srcCount);
     for (const ov of overlays) measure(ov); // 端末の書体に合わせて文字の大きさを取り直す
@@ -1303,7 +1363,7 @@ export async function docOpened() {
     refreshAll();
     const parts = [];
     if (overlays.length) parts.push(`書き込み ${overlays.length} 件`);
-    if (savedOrder) parts.push("ページの回転・削除・並べ替え");
+    if (savedOrder) parts.push("ページの変更(回転・削除・並べ替え・挿入)");
     api.toast(`前回の${parts.join("と")}を復元しました。`);
   }
   updateBars();
@@ -1470,6 +1530,14 @@ export function init(a) {
   $("op-delete").addEventListener("click", deletePages);
   $("op-up").addEventListener("click", () => movePagesBy(-1));
   $("op-down").addEventListener("click", () => movePagesBy(1));
+  $("op-insert").addEventListener("click", () => {
+    if (api.state.doc) $("insert-input").click();
+  });
+  $("insert-input").addEventListener("change", (e) => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    insertPdfs(files);
+  });
   initThumbDrag();
 
   $("btn-undo").addEventListener("click", undo);
