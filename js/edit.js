@@ -320,6 +320,7 @@ function flushPersist() {
   run?.();
 }
 function persistSoon() {
+  if (restoring) return; // 復元が済む前の空の状態で、保管してある内容を上書きしない
   flushPersist(); // 別の PDF の分が待っていたら、取り消さずに先に済ませる
   const key = docKey;
   const data = JSON.stringify(overlays);
@@ -555,6 +556,13 @@ function startEditing(ov, isNew) {
     if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
       e.preventDefault();
       commitEditing();
+    }
+    // 保存 (Ctrl+S) と印刷 (Ctrl+P) は、入力中でもアプリ側で受ける (止めるとブラウザの
+    // 「ページを保存」やこの画面の印刷になってしまう)。入力中の文字は確定してから進む
+    const k = (e.key || "").toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && (k === "s" || k === "p")) {
+      commitEditing();
+      return;
     }
     e.stopPropagation();
   });
@@ -1493,12 +1501,13 @@ async function save(opts) {
 
   api.setBusy(true, "保存しています…");
   try {
-    const { bytes, redactCount, vectorCount, secure } = await exportPdf(api.getOrder());
+    const { bytes, redactCount, vectorCount, secure, decrypted } = await exportPdf(api.getOrder());
     const blob = new Blob([bytes], { type: "application/pdf" });
     const notes =
       (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : "") +
       (vectorCount ? `(文字 ${vectorCount} 件は文字のまま埋め込み)` : "") +
-      (secure ? "(作成者などの情報を消去済み)" : "");
+      (secure ? "(作成者などの情報を消去済み)" : "") +
+      (decrypted ? "(パスワード・制限は外して保存)" : "");
 
     if (handle) {
       const w = await handle.createWritable();
@@ -1534,6 +1543,8 @@ async function save(opts) {
  * 濃さや用紙の扱いはブラウザ任せなので、提出用の印刷は「保存 → Adobe Reader で印刷」を勧める。
  */
 let printUrl = null;
+let printCancel = null;
+
 async function printPdf() {
   commitEditing();
   const d = api.state.doc;
@@ -1561,6 +1572,7 @@ async function printPdf() {
     api.toast("このブラウザでは印刷画面を直接出せませんでした。印刷用の PDF をダウンロードしたので、開いて印刷してください。", 10000);
   };
   $("print-frame")?.remove();
+  printCancel?.(); // 前の印刷の待ち時間が残っていたら止める (後から「出せませんでした」と出ないように)
   const frame = document.createElement("iframe");
   frame.id = "print-frame";
   frame.setAttribute("aria-hidden", "true");
@@ -1571,6 +1583,10 @@ async function printPdf() {
     done = true;
     fallback();
   }, 15000);
+  printCancel = () => {
+    done = true;
+    clearTimeout(timer);
+  };
   frame.addEventListener("load", () => {
     if (done) return;
     // PDF の表示部品の準備が終わるのを少し待ってから印刷画面を出す
@@ -1638,9 +1654,14 @@ async function exportPdf(order) {
         items.push({ page: at, x: ov.x, y: ov.y, w: ov.w, h: ov.h, fill, redact: true });
         continue;
       }
-      if (ov.type === "stamp" && ov.props.kind === "image") {
-        const a = assets.get(ov.props.assetId);
-        if (!a) throw new Error("スタンプ画像が見つかりません(この端末の保管内容が消えた可能性があります)");
+      const asset = ov.type === "stamp" && ov.props.kind === "image" ? assets.get(ov.props.assetId) : null;
+      if (ov.type === "stamp" && ov.props.kind === "image" && !asset) {
+        throw new Error("スタンプ画像が見つかりません(この端末の保管内容が消えた可能性があります)");
+      }
+      // 画像スタンプは元の画像のまま入れる。ただし押した後でページを回したものは、
+      // 画面と同じ向きになるよう、下の経路で回した絵にして入れる
+      if (asset && !(ov.rot && asset.bitmap)) {
+        const a = asset;
         if (!imageIndex.has(a.id)) {
           imageIndex.set(a.id, images.length);
           images.push(await a.blob.arrayBuffer());
@@ -1657,7 +1678,7 @@ async function exportPdf(order) {
     canvas.width = canvas.height = 0;
     const secure = secureOn();
     const r = await api.call("export", { items, images, pages: order, secure }, images);
-    return { bytes: r.bytes, redactCount, vectorCount, secure };
+    return { bytes: r.bytes, redactCount, vectorCount, secure, decrypted: !!r.decrypted };
   }
 }
 
@@ -1738,13 +1759,27 @@ async function exists(dir, name) {
  */
 export function stash() {
   if (!canEdit || !api?.state.doc) return null;
+  // 開いた直後でまだ復元が済んでいないときは、空の内容で控えを上書きしない
+  // (受け取った控えをそのまま返す。無ければ次に開いたとき端末内の保管から戻す)
+  if (restoring) return restoring.stashed;
   commitEditing();
   flushPersist();
   return { overlays, order: api.getOrder(), sources: sources.slice(), undoStack, redoStack, savedSnap };
 }
 
+let restoring = null; // 復元の途中だけ { stashed }
+
 export async function docOpened(stashed) {
   if (!canEdit) return;
+  const token = (restoring = { stashed: stashed || null });
+  try {
+    await restoreDoc(stashed);
+  } finally {
+    if (restoring === token) restoring = null;
+  }
+}
+
+async function restoreDoc(stashed) {
   const d = api.state.doc;
   docKey = d.posKey;
   overlays = [];
@@ -1771,12 +1806,13 @@ export async function docOpened(stashed) {
       }
       if (!api.state.doc || api.state.doc.gen !== gen) return;
     }
+    if (!api.state.doc || api.state.doc.gen !== gen) return;
     if (ok && validOrder(stashed.order, d.srcCount)) {
       overlays = stashed.overlays.filter((o) => o.page < d.srcCount);
       savedSnap = stashed.savedSnap;
       undoStack = stashed.undoStack;
       redoStack = stashed.redoStack;
-      if (JSON.stringify(stashed.order) !== JSON.stringify(api.getOrder())) api.setOrder(stashed.order);
+      if (JSON.stringify(stashed.order) !== JSON.stringify(api.getOrder())) api.setOrder(stashed.order, { restore: true });
       refreshAll();
       updateBars();
       return;
@@ -1804,12 +1840,13 @@ export async function docOpened(stashed) {
     }
     if (!api.state.doc || api.state.doc.gen !== gen) return;
   }
+  if (!api.state.doc || api.state.doc.gen !== gen) return;
   if (!sourcesOk) api.toast("前回挿入した PDF を読み込み直せなかったため、ページの並びは復元していません。", 8000);
   const savedOrder = sourcesOk && validOrder(saved?.order, d.srcCount) ? saved.order : null;
   if (saved?.overlays?.length || savedOrder) {
     overlays = (saved.overlays || []).filter((o) => o.page < d.srcCount);
     for (const ov of overlays) measure(ov); // 端末の書体に合わせて文字の大きさを取り直す
-    if (savedOrder) api.setOrder(savedOrder);
+    if (savedOrder) api.setOrder(savedOrder, { restore: true });
     refreshAll();
     const parts = [];
     if (overlays.length) parts.push(`書き込み ${overlays.length} 件`);
@@ -2005,7 +2042,7 @@ export function init(a) {
   document.addEventListener("keydown", (e) => {
     if (!api.state.doc) return;
     const mod = e.ctrlKey || e.metaKey;
-    const key = e.key.toLowerCase();
+    const key = (e.key || "").toLowerCase();
     if (mod && key === "s") {
       e.preventDefault();
       save();

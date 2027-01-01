@@ -13,6 +13,9 @@ const $ = (id) => document.getElementById(id);
 const SIZE_KEY = "kpdf3web.gridSize";
 const DATE_KEY = "kpdf3web.splitDate";
 const CACHE_MAX = 400;
+// サムネイルの絵に使うメモリの上限 (画素数)。大きく表示すると 1 枚が数 MB になるので、枚数だけでなく
+// 合計でも抑える。タブレットはブラウザ全体の上限が低いので控えめに。
+const CACHE_PIXELS = matchMedia("(pointer: coarse)").matches ? 24e6 : 64e6;
 const HEAD_H = 46;
 const SEP_W = 16;
 
@@ -279,12 +282,16 @@ export function renderFailed(task) {
 export function applyRender(task, canvas) {
   cache.delete(task.key);
   cache.set(task.key, { canvas, scale: task.scale });
-  if (cache.size > CACHE_MAX) {
+  let pixels = 0;
+  for (const c of cache.values()) pixels += c.canvas.width * c.canvas.height;
+  if (cache.size > CACHE_MAX || pixels > CACHE_PIXELS) {
     const shown = new Set([...els.keys()].map(api.pageKey));
-    for (const k of cache.keys()) {
+    for (const [k, c] of cache) {
       if (shown.has(k)) continue;
+      pixels -= c.canvas.width * c.canvas.height;
+      c.canvas.width = c.canvas.height = 0; // iOS でメモリを確実に返す
       cache.delete(k);
-      if (cache.size <= CACHE_MAX) break;
+      if (cache.size <= CACHE_MAX && pixels <= CACHE_PIXELS) break;
     }
   }
   if (!open || !lay) return;
@@ -333,8 +340,11 @@ export function orderChanged() {
   for (const id of [...starts]) if (api.displayOf(id) < 0) starts.delete(id);
   failed.clear();
   if (open) {
+    // 見ていた場所を保つ (表示側の現在ページへ飛ばすと、離れた所を操作するたびに先頭へ戻ってしまう)
+    const flow = $("grid-flow");
+    const top = flow.scrollTop;
     layout();
-    reveal(api.state.current);
+    flow.scrollTop = top;
     update();
   }
 }
@@ -519,8 +529,15 @@ export function init(a) {
     line.hidden = true;
     if (t) edit.movePages(ids, t.index);
   });
-  content.addEventListener("dragend", () => {
+  // 掴んだページが画面外へ流れて消えた後でも確実に解除されるよう、文書全体で受ける
+  const endDrag = () => {
     dragging = null;
     line.hidden = true;
+  };
+  content.addEventListener("dragend", endDrag);
+  document.addEventListener("dragend", endDrag);
+  document.addEventListener("dragenter", (e) => {
+    // 外からファイルを持ち込んだとき (ページのドラッグではない) は、残っていた状態を捨てる
+    if (dragging && [...(e.dataTransfer?.types || [])].includes("Files")) endDrag();
   });
 }

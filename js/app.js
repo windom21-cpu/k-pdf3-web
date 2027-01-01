@@ -69,7 +69,11 @@ worker.onmessage = (ev) => {
   if (m.type === "search") return onSearchResults(m);
 };
 worker.onerror = (e) => {
-  readyReject(new Error(e.message || "PDF エンジンを読み込めませんでした"));
+  const err = new Error(e.message || "PDF エンジンを読み込めませんでした");
+  readyReject(err);
+  // 返事を待っている処理があれば失敗として返す (待ったまま画面が固まらないように)
+  for (const p of pending.values()) p.reject(err);
+  pending.clear();
 };
 
 async function call(cmd, args, transfer) {
@@ -92,10 +96,24 @@ function toast(msg, ms = 5000) {
   toastTimer = setTimeout(() => (t.hidden = true), ms);
 }
 
+let busy = false;
 function setBusy(on, text) {
   if (text) $("busy-text").textContent = text;
   $("busy").hidden = !on;
+  // 処理中は画面の操作を受け付けない (保存の途中でタブを替えたり別の PDF を開いたりすると、
+  // 別の PDF の内容で保存してしまうため)。マウスは CSS の覆いで、キーは下で止める。
+  busy = !!on;
+  document.body.classList.toggle("busy", busy);
 }
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (!busy) return;
+    e.stopImmediatePropagation();
+    if (e.ctrlKey || e.metaKey || e.key === "Tab" || e.key === "Enter" || e.key === " ") e.preventDefault();
+  },
+  true,
+);
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -156,6 +174,10 @@ const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified || 0}`;
 
 /** PDF を開く。複数渡されたら、それぞれを別のタブにして最初の 1 つを表示する。 */
 async function openFiles(files, opts = {}) {
+  if (busy) {
+    toast("処理が終わってから開いてください。");
+    return;
+  }
   const list = [...(files || [])];
   const pdfs = list.filter(isPdf);
   if (!pdfs.length) {
@@ -455,6 +477,9 @@ function initDoc(file, info, opts) {
     const saved = loadPositions()[state.doc.posKey];
     if (saved) start = saved[0];
   }
+  // 控えてある位置は「編集後の並びでの何ページ目か」。このあと edit.docOpened が並び (削除・挿入・
+  // 並べ替え) を戻すので、そのときに改めてこの位置へ合わせる (setOrder の restore)。
+  state.doc.restorePage = Number.isInteger(opts.page) ? null : start;
   start = clamp(start, 0, n - 1);
   state.current = -1;
   viewer.scrollLeft = 0;
@@ -690,9 +715,11 @@ function rotateRect(r, rot, W, H) {
 }
 
 /** ページの並びを入れ替える。表示・サムネイル・しおり・検索をすべて作り直す。 */
-function setOrder(order) {
+function setOrder(order, opts = {}) {
   const d = state.doc;
   if (!d) return;
+  const restore = opts.restore && Number.isInteger(d.restorePage) ? d.restorePage : null;
+  d.restorePage = null;
   const keepId = d.order[clamp(state.current, 0, d.order.length - 1)]?.id;
   const oldIndex = clamp(state.current, 0, d.order.length - 1);
   for (const [i, p] of state.pages) removePage(i, p);
@@ -702,7 +729,10 @@ function setOrder(order) {
   for (const id of [...state.sel]) if (!d.idToDisp.has(id)) state.sel.delete(id);
   rebuildSizes();
   $("page-total").textContent = `/ ${d.pageCount}`;
-  state.current = clamp(displayOf(keepId) >= 0 ? displayOf(keepId) : oldIndex, 0, d.pageCount - 1);
+  state.current = clamp(restore ?? (displayOf(keepId) >= 0 ? displayOf(keepId) : oldIndex), 0, d.pageCount - 1);
+  // 古い並びで作ったサムネイルを先に片付ける (ページが減ったとき、無くなった番号を参照しないように)
+  for (const el of state.thumbs.els.values()) el.remove();
+  state.thumbs.els.clear();
   layout();
   const target = state.current;
   state.current = -1;
@@ -980,7 +1010,9 @@ function updateThumbs() {
 
 function updateThumbCurrent(reveal) {
   const th = state.thumbs;
+  const count = state.doc ? state.doc.order.length : 0;
   for (const [i, el] of th.els) {
+    if (i >= count) continue;
     el.classList.toggle("current", i === state.current);
     el.classList.toggle("selected", state.sel.has(pageId(i)));
   }
@@ -1475,7 +1507,9 @@ document.addEventListener("gestureend", (e) => e.preventDefault());
 // キーボード
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  const key = e.key.toLowerCase();
+  const key = (e.key || "").toLowerCase();
+  // 案内やパスワードの画面が出ている間は、後ろの文書を動かさない
+  if (document.querySelector("dialog[open]")) return;
   if (mod && key === "o") {
     e.preventDefault();
     pickFile();
@@ -1541,6 +1575,7 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   $("drop-overlay").hidden = true;
+  if (document.querySelector("dialog[open]")) return;
   openFiles(e.dataTransfer.files); // 複数まとめて放したら、それぞれ別のタブで開く
 });
 
@@ -1648,6 +1683,7 @@ workerReady.catch((e) => toast("PDF エンジンを読み込めませんでし�
           const name = decodeURIComponent(url.pathname.split("/").pop() || "PDF");
           const page = parseInt(q.get("page") || "", 10);
           const tab = q.get("tab");
+          setBusy(false); // 取得は済んだ。ここからは通常の「開く」と同じ
           await openFile(new File([blob], name, { type: "application/pdf", lastModified: 0 }), {
             page: Number.isFinite(page) ? page - 1 : undefined,
             tab,

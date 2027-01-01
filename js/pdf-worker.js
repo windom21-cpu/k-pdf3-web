@@ -60,6 +60,7 @@ class BlobStreamHandle {
 }
 
 let doc = null;
+let docStream = null; // doc の読み取り元。閉じるときに読み込みキャッシュ (最大 48MB) をすぐ手放す
 // 挿入した別の PDF。ページ番号は「通し番号」で扱う:
 //   0 .. (本体のページ数 - 1) が本体、その後ろに挿入した PDF のページが順に続く。
 let extras = []; // [{ doc, file, start, count }]
@@ -74,6 +75,7 @@ function closeDoc() {
   for (const x of extras) {
     try {
       x.doc.destroy();
+      x.stream?.destroy();
     } catch {
       /* ignore */
     }
@@ -87,6 +89,12 @@ function closeDoc() {
     }
     doc = null;
   }
+  try {
+    docStream?.destroy();
+  } catch {
+    /* ignore */
+  }
+  docStream = null;
 }
 
 /** 通し番号のページを読み込む (本体か、挿入した PDF か)。 */
@@ -311,7 +319,9 @@ function buildSubsetTtf(gids) {
   let ttf = vfont.ttf;
   try {
     scratch = new mupdf.PDFDocument();
-    const ref = scratch.addFont(new mupdf.Font(vfont.name, vfont.ttf));
+    const full = new mupdf.Font(vfont.name, vfont.ttf);
+    const ref = scratch.addFont(full);
+    full.destroy(); // PDF 側が自分の分を持つので、こちらはすぐ手放す (9MB 前後ある)
     const hex = gids.map((g) => g.toString(16).padStart(4, "0")).join("");
     const page = scratch.addPage([0, 0, 100, 100], 0, { Font: { F0: ref } }, `BT /F0 10 Tf <${hex}> Tj ET`);
     scratch.insertPage(-1, page);
@@ -376,7 +386,9 @@ function embedVectorFont(pdf, items) {
     }
   }
   const subset = buildSubsetTtf([...gidSet].sort((a, b) => a - b));
-  const ref = pdf.addFont(new mupdf.Font(vfont.name, subset));
+  const font = new mupdf.Font(vfont.name, subset);
+  const ref = pdf.addFont(font);
+  font.destroy();
   ref.put("ToUnicode", pdf.addStream(buildToUnicodeCMap(gidToCp), pdf.newDictionary()));
   return ref;
 }
@@ -422,6 +434,9 @@ function exportWithOverlays(items, images, pages, secure) {
     }
     const pdf = out.asPDF();
     if (!pdf) throw new Error("PDF ではないため保存できません");
+    // パスワードや制限の付いた PDF は、外して保存する (アプリ版と同じ。提出用の写しを作るため)。
+    // 付けたまま書き出すと、墨消しや情報の消去の結果を確かめにくい。
+    const wasEncrypted = !pdf.getTrailer().get("Encrypt").isNull();
 
     const mainCount = pdf.countPages();
     pages ??= Array.from({ length: mainCount }, (_, i) => ({ id: i, rot: 0 }));
@@ -433,10 +448,18 @@ function exportWithOverlays(items, images, pages, secure) {
     let grafted = 0;
     for (const x of extras) {
       const src = x.doc.asPDF();
-      for (let j = 0; j < x.count; j++) {
-        if (!used.has(x.start + j)) continue;
-        pdf.graftPage(-1, src, j);
-        indexOf.set(x.start + j, mainCount + grafted++);
+      // 同じ挿入元のページは 1 つの対応表で取り込む (書体や画像など、ページ間で共有している
+      // 部品が 1 回だけ写される。ページごとに取り込むと、その数だけ重複して巨大になる)
+      let map = null;
+      try {
+        for (let j = 0; j < x.count; j++) {
+          if (!used.has(x.start + j)) continue;
+          map ??= pdf.newGraftMap();
+          map.graftPage(-1, src, j);
+          indexOf.set(x.start + j, mainCount + grafted++);
+        }
+      } finally {
+        map?.destroy();
       }
     }
     pages = pages.map((p) => ({ id: indexOf.get(p.id) ?? p.id, rot: p.rot }));
@@ -492,10 +515,20 @@ function exportWithOverlays(items, images, pages, secure) {
         // 墨消し: 先に中身を削除する (この後で塗りと他の書き込みを上に載せる)
         const redactions = list.filter((it) => it.redact);
         if (redactions.length) {
+          // 他のソフトで付けたまま適用していない墨消しがあると、下の applyRedactions が
+          // それも一緒に適用してしまう (利用者が指定していない範囲が黙って消える)。扱えないので止める。
+          // (一覧は、こちらの墨消しを足す前に取っておく)
+          const existing = [...page.getWidgets(), ...page.getAnnotations()];
+          if (existing.some((a) => a.getType() === "Redact")) {
+            throw new Error("このページには、他のソフトで付けた未適用の墨消しがあるため、墨消しを保存できません。元のソフトで適用するか取り除いてから開き直してください。");
+          }
+          const rects = [];
           for (const it of redactions) {
             const x = it.x + bounds[0];
             const y = it.y + bounds[1];
-            page.createAnnotation("Redact").setRect([x, y, x + it.w, y + it.h]);
+            const rect = [x, y, x + it.w, y + it.h];
+            rects.push(rect);
+            page.createAnnotation("Redact").setRect(rect);
           }
           page.applyRedactions(
             false, // 塗りは下で自前で描く
@@ -503,6 +536,24 @@ function exportWithOverlays(items, images, pages, secure) {
             mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
             mupdf.PDFPage.REDACT_TEXT_REMOVE,
           );
+          // applyRedactions が消すのはページ本体の中身だけ。範囲に掛かる注釈 (コメント、テキスト
+          // ボックス、スタンプなど) とフォームの入力欄は別の部品なので、ここで取り除く。
+          // 残すと、その中身がファイルに残るうえ、保存した PDF では塗りの上に表示されてしまう。
+          const hit = (b) => rects.some((r) => b[0] < r[2] && b[2] > r[0] && b[1] < r[3] && b[3] > r[1]);
+          // (墨消しの適用で注釈の一覧が作り直されるので、ページを読み直して新しい一覧を使う)
+          const fresh = pdf.loadPage(pageIndex);
+          try {
+            for (const a of [...fresh.getWidgets(), ...fresh.getAnnotations()]) {
+              if (!hit(a.getBounds())) continue;
+              // 入力欄の値は、欄の部品やその親に入っている。欄ごと消す前に値を消しておく
+              for (let o = a.getObject(), depth = 0; o && o.isDictionary() && depth < 8; o = o.get("Parent"), depth++) {
+                for (const k of ["V", "DV", "RV", "Contents", "RC", "AP"]) o.delete(k);
+              }
+              fresh.deleteAnnotation(a);
+            }
+          } finally {
+            fresh.destroy();
+          }
           redacted = true;
         }
 
@@ -553,7 +604,11 @@ function exportWithOverlays(items, images, pages, secure) {
           } else if (it.fill) {
             ops += `q ${it.fill.map(num).join(" ")} rg ${m.map(num).join(" ")} cm 0 0 1 1 re f Q\n`;
           } else {
-            const name = `KpW${++serial}`;
+            // 前に保存したときの名前 (KpW1 など) がページに残っていることがある。
+            // 同じ名前で登録すると、前の文字やスタンプが今回の画像に置き換わってしまうので、空いている名前を使う
+            let name;
+            do name = `KpW${++serial}`;
+            while (!xobj.get(name).isNull());
             xobj.put(name, imageRef(it.img));
             ops += `q ${m.map(num).join(" ")} cm /${name} Do Q\n`;
           }
@@ -592,14 +647,18 @@ function exportWithOverlays(items, images, pages, secure) {
 
     // 書き足した画像を圧縮する (指定しないと無圧縮のまま入り、数 MB 単位で膨らむ)。
     // 墨消しやページの削除があるときは、消した中身が残らないよう不要なものを捨てて書き出す。
-    const buf = pdf.saveToBuffer(redacted || reordered || secure ? "garbage=yes,compress=yes" : "compress=yes");
+    const opts = ["compress=yes"];
+    if (redacted || reordered || secure || wasEncrypted) opts.push("garbage=yes");
+    if (wasEncrypted) opts.push("decrypt=yes");
+    const buf = pdf.saveToBuffer(opts.join(","));
     try {
-      return new Uint8Array(buf.asUint8Array()); // wasm ヒープからコピー
+      return { bytes: new Uint8Array(buf.asUint8Array()), decrypted: wasEncrypted }; // wasm ヒープからコピー
     } finally {
       buf.destroy();
     }
   } finally {
     out.destroy();
+    stream.destroy(); // 読み込みキャッシュをすぐ手放す (分割保存で何度も呼ばれる)
   }
 }
 
@@ -654,8 +713,8 @@ const handlers = {
     closeDoc();
     currentFile = file;
     currentPassword = null;
-    const stream = new mupdf.Stream(new BlobStreamHandle(file));
-    doc = mupdf.Document.openDocument(stream, "application/pdf");
+    docStream = new mupdf.Stream(new BlobStreamHandle(file));
+    doc = mupdf.Document.openDocument(docStream, "application/pdf");
     if (doc.needsPassword()) return { needsPassword: true };
     const info = describeDoc();
     streamPageSizes();
@@ -747,6 +806,7 @@ const handlers = {
     try {
       d = mupdf.Document.openDocument(stream, "application/pdf");
     } catch {
+      stream.destroy();
       throw new Error("PDF として読み込めませんでした");
     }
     try {
@@ -755,7 +815,7 @@ const handlers = {
       const count = d.countPages();
       if (!count) throw new Error("ページがありません");
       const start = totalPages();
-      const x = { doc: d, file, start, count };
+      const x = { doc: d, stream, file, start, count };
       extras.push(x);
       const sizes = new Float32Array(count * 2);
       for (let j = 0; j < count; j++) {
@@ -770,7 +830,10 @@ const handlers = {
       }
       return { result: { start, count, sizes }, transfer: [sizes.buffer] };
     } catch (e) {
-      if (!extras.some((x) => x.doc === d)) d.destroy();
+      if (!extras.some((x) => x.doc === d)) {
+        d.destroy();
+        stream.destroy();
+      }
       throw e;
     }
   },
@@ -781,8 +844,8 @@ const handlers = {
   },
   export({ items, images, pages, secure }) {
     if (!doc || !currentFile) throw new Error("文書が開かれていません");
-    const bytes = exportWithOverlays(items, images, pages, !!secure);
-    return { result: { bytes }, transfer: [bytes.buffer] };
+    const { bytes, decrypted } = exportWithOverlays(items, images, pages, !!secure);
+    return { result: { bytes, decrypted }, transfer: [bytes.buffer] };
   },
   search({ id, query }) {
     if (!doc) throw new Error("文書が開かれていません");

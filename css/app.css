@@ -331,6 +331,14 @@ body.has-doc #welcome { display: none; }
 #drop-overlay div { background: #fff; padding: 14px 22px; border-radius: 12px; font-size: 17px; font-weight: 600; color: var(--accent); }
 
 /* 読み込み中・通知 */
+/* 処理中は画面全体を覆って、クリックやドラッグを受け付けない */
+body.busy::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+  cursor: progress;
+}
 #busy {
   position: fixed;
   z-index: 60;

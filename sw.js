@@ -4,7 +4,7 @@
 //   - mupdf (約 10MB、版ごとに不変): 保存分を優先する
 // 利用者が開いた PDF は保存しない。
 
-const SHELL_CACHE = "kpdf3web-shell-v17";
+const SHELL_CACHE = "kpdf3web-shell-v18";
 const VENDOR_CACHE = "kpdf3web-mupdf-1.27.0";
 const SHELL = [
   "./",
@@ -80,8 +80,12 @@ self.addEventListener("fetch", (event) => {
         const cache = await caches.open(SHELL_CACHE);
         try {
           const res = await fetch(req, { cache: "no-cache" });
-          if (res.ok) cache.put(key, res.clone());
-          return res;
+          if (res.ok) {
+            cache.put(key, res.clone());
+            return res;
+          }
+          // 配信側の一時的な不調 (404 / 5xx) のときは、手元の写しがあればそれを使う
+          return (await cache.match(key)) || res;
         } catch (e) {
           const hit = await cache.match(key);
           if (hit) return hit;
