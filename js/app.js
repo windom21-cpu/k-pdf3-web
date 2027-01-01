@@ -961,7 +961,7 @@ function fillThumb(i, el) {
     const [w, h] = fitBox(canvas.width, canvas.height, th.boxW, th.boxH);
     canvas.style.width = w + "px";
     canvas.style.height = h + "px";
-    box.appendChild(canvas);
+    box.appendChild(edit.withOverlays(canvas, i, w, h));
   } else {
     const blank = document.createElement("div");
     blank.className = "thumb-blank";
@@ -1659,7 +1659,13 @@ $("share-send").addEventListener("click", () => {
 
 // ---------------------------------------------------------------- 起動
 
-edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, setDirty, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
+// 書き込みが変わったら、サムネイルと一覧に重ねている分を描き直す
+function refreshThumbOverlays() {
+  for (const [i, el] of state.thumbs.els) fillThumb(i, el);
+  grid.overlaysChanged();
+}
+
+edit.init({ refreshThumbOverlays, state, pageZoom, pageW, pageH, call, toast, setBusy, setDirty, openFile: reopenActive, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent, addSource });
 grid.init({ state, pageW, pageH, pageId, pageKey, displayOf, goToPage, pump, toast, selectByClick });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");

@@ -160,7 +160,12 @@ function fill(i, el) {
   }
   node.style.width = w + "px";
   node.style.height = h + "px";
-  box.appendChild(node);
+  box.appendChild(c ? edit.withOverlays(node, i, w, h) : node);
+}
+
+/** 書き込みが変わった: 出ている分を描き直す。 */
+export function overlaysChanged() {
+  for (const [i, el] of els) fill(i, el);
 }
 
 function update() {

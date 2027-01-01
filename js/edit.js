@@ -748,6 +748,35 @@ function buildLayer(i, p) {
 function refreshAll() {
   if (!api.state.doc) return;
   for (const [i, p] of api.state.pages) buildLayer(i, p);
+  api.refreshThumbOverlays?.();
+}
+
+/**
+ * サムネイル・ページ一覧用: ページの絵 (node。幅 w・高さ h の CSS px) に、そのページの書き込みを重ねたものを返す。
+ * ページの絵そのものには描き込まない (絵は使い回すので、書き込みを変えるたびに重ねる方だけ作り直す)。
+ */
+export function withOverlays(node, i, w, h) {
+  if (!canEdit || !api?.state.doc) return node;
+  const pid = api.pageId(i);
+  const list = overlays.filter((ov) => ov.page === pid && !(editing && editing.ov === ov && editing.isNew));
+  if (!list.length) return node;
+  const wrap = document.createElement("span");
+  wrap.className = "ov-mini-wrap";
+  wrap.style.width = w + "px";
+  wrap.style.height = h + "px";
+  const canvas = document.createElement("canvas");
+  canvas.className = "ov-mini";
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.width = Math.max(1, Math.round(w * dpr));
+  canvas.height = Math.max(1, Math.round(h * dpr));
+  const s = (w / api.pageW(i)) * dpr;
+  const ctx = canvas.getContext("2d");
+  for (const ov of list) {
+    ctx.setTransform(s, 0, 0, s, ov.x * s, ov.y * s);
+    drawOverlay(ctx, ov);
+  }
+  wrap.append(node, canvas);
+  return wrap;
 }
 
 export function pageCreated(i, p) {

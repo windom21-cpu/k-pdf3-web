@@ -173,6 +173,8 @@ def run(c):
     c.call("Input.insertText", text="吹き出し TEST")
     esc(); esc()
     check("吹き出しを置ける", c.ev("document.querySelectorAll('.ov.callout').length") == 1)
+    time.sleep(0.3)
+    check("サムネイルに書き込みが映る", c.ev("document.querySelectorAll('.thumb[data-page=\"0\"] canvas.ov-mini').length") == 1)
 
     # ---- ページ操作
     goto(2)
