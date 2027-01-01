@@ -1,4 +1,5 @@
 :root {
+  --rail-w: 0px;
   --bg: #f4f5f7;
   --bar: #f4f5f7;
   --line: #d3d6dc;
@@ -392,8 +393,8 @@ body.can-edit.has-doc #propbar:not([hidden]) { flex: none; display: block; posit
 #propbar-in {
   position: absolute;
   top: 8px;
-  right: 24px;
-  max-width: calc(100vw - 36px);
+  right: calc(var(--rail-w) + 24px);
+  max-width: calc(100vw - var(--rail-w) - 36px);
   display: flex;
   align-items: center;
   gap: 14px;
@@ -438,6 +439,14 @@ body.tool-text .page { cursor: text; }
 #propbar[data-kind="image"] .for-color, #propbar[data-kind="placing"] .for-color,
 #propbar[data-kind="placing"] #btn-delete { display: none; }
 #propbar .propbar-hint { display: none; }
+#propbar[data-kind="callout-new"] .hint-callout-new,
+#propbar[data-kind="callout"] .hint-callout,
+#propbar[data-kind="drawing"] .hint-drawing,
+#propbar[data-kind="shape"] .hint-shape { display: block; }
+#propbar .for-width { display: none; }
+#propbar[data-kind="shape"] .for-width, #propbar[data-kind="drawing"] .for-width { display: inline-flex; }
+#propbar[data-kind="shape"] .for-text, #propbar[data-kind="drawing"] .for-text,
+#propbar[data-kind="drawing"] #btn-delete, #propbar[data-kind="callout-new"] #btn-delete { display: none; }
 #propbar[data-kind="text"] .hint-text,
 #propbar[data-kind="placing"] .hint-placing,
 #propbar[data-kind="stamp"] .hint-stamp, #propbar[data-kind="image"] .hint-stamp { display: block; }
@@ -447,7 +456,7 @@ body.tool-text .page { cursor: text; }
   position: fixed;
   z-index: 40;
   top: calc(var(--btn) + 12px);
-  right: 12px;
+  right: calc(var(--rail-w) + 12px);
   width: min(480px, calc(100vw - 24px));
   padding: 12px;
   background: #fff;
@@ -638,3 +647,76 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
   body.can-edit #edit-group { margin: 0 2px; padding: 0 4px; }
   .tb-group { flex: none; } /* 縮むのはファイル名だけにする (ボタン同士が重ならないように) */
 }
+
+/* ---------- 編集の道具の列 (右端に縦に並べる。「編集」ボタンで出し入れ) ---------- */
+#toolrail { display: none; }
+body.can-edit.has-doc.edit-open { --rail-w: 64px; }
+body.can-edit.has-doc.edit-open:not(.grid-open) #toolrail {
+  flex: none;
+  width: var(--rail-w);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px 4px;
+  background: var(--bar);
+  border-left: 1px solid var(--line);
+  overflow-y: auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.rail-btn {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 52px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rail-btn svg { width: 22px; height: 22px; }
+.rail-btn:hover:not(:disabled) { background: #e6e8ec; }
+.rail-btn:active:not(:disabled) { background: #d9dce2; }
+.rail-btn:disabled { opacity: .35; cursor: default; }
+.rail-btn.active { background: var(--accent-weak); border-color: #b9cff2; color: var(--accent); font-weight: 600; }
+.rail-sep { flex: none; height: 1px; margin: 6px 4px; background: var(--line); }
+@media (max-height: 520px) { .rail-btn { height: 44px; } .rail-btn svg { width: 18px; height: 18px; } }
+
+/* ---------- 図形・吹き出し ---------- */
+#shape-pop {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  gap: 4px;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, .22);
+}
+.shape-item { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; width: 56px; height: 56px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+.shape-item svg { width: 24px; height: 24px; }
+.shape-item:hover { background: #eef0f4; }
+.shape-item.active { background: var(--accent-weak); border-color: var(--accent); color: var(--accent); }
+body.tool-shape .page, body.tool-callout .page { cursor: crosshair; }
+body.tool-shape .ov, body.tool-callout .ov { pointer-events: none; }
+body.tool-shape .ov.selected, body.tool-callout .ov.selected { pointer-events: auto; }
+/* 図形は枠の四角ではなく線の近くだけで選べるようにしている (edit.js の hitShape)。四角全体には印を出さない */
+.ov.shape { cursor: default; }
+.ov.shape:hover { outline-color: transparent; }
+.ov.shape.selected { outline: 1px dashed rgba(31, 95, 191, .55); cursor: move; }
+.ov.callout canvas { position: absolute; pointer-events: none; }
+.ov-edit { z-index: 5; }
+.ov-pt { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; border: 2px solid var(--accent); border-radius: 50%; background: #fff; cursor: crosshair; touch-action: none; z-index: 3; }
+.ov-draft { position: absolute; pointer-events: none; }
+.ov-draft canvas { position: absolute; display: block; }

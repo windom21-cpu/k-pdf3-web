@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
 <link rel="apple-touch-icon" href="icons/favicon-180.png">
-<link rel="stylesheet" href="css/app.css?v=20">
+<link rel="stylesheet" href="css/app.css?v=21">
 </head>
 <body>
 
@@ -46,15 +46,7 @@
   <button id="btn-grid" class="tb-btn tb-text" title="ページ一覧(サムネイルを並べて表示。PC ではページの整理と分割保存)" disabled>一覧</button>
 
   <div class="tb-group" id="edit-group">
-    <button id="btn-text" class="tb-btn tb-text" title="文字を入れる(ページ上の入れたい場所をクリック)">文字</button>
-    <button id="btn-stamp" class="tb-btn tb-text" title="スタンプを押す(日付・定型・画像)">スタンプ</button>
-    <button id="btn-redact" class="tb-btn tb-text" title="墨消し(ドラッグで範囲を指定。保存すると範囲内の文字・画像を PDF から削除)">墨消し</button>
-    <button id="btn-undo" class="tb-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す" disabled>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7L5 11l4 4M5 11h9a5 5 0 0 1 0 10h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button id="btn-redo" class="tb-btn" title="やり直す (Ctrl+Y)" aria-label="やり直す" disabled>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7l4 4-4 4M19 11h-9a5 5 0 0 0 0 10h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
+    <button id="btn-edit" class="tb-btn tb-text" title="編集の道具(文字・吹き出し・図形・スタンプ・墨消し)を、画面の右端に出す / しまう" aria-pressed="false">編集</button>
     <button id="btn-print" class="tb-btn tb-text" title="印刷 (Ctrl+P)。書き込みを入れた内容をブラウザの印刷画面に渡します。サムネイルで 2 ページ以上選んでいれば、そのページだけを印刷します。">印刷</button>
     <button id="btn-save" class="tb-btn tb-text" title="書き込みを入れた PDF を保存 (Ctrl+S)">保存</button>
     <button id="btn-save-opt" class="tb-btn" title="保存の設定(作成者などの情報を消すかどうか)" aria-label="保存の設定" aria-haspopup="true" aria-expanded="false">
@@ -89,6 +81,13 @@
       <option value="blue">青</option>
     </select>
   </label>
+  <label class="for-width">太さ
+    <select id="prop-width">
+      <option value="0.75">細い</option>
+      <option value="1.5">ふつう</option>
+      <option value="3">太い</option>
+    </select>
+  </label>
   <label class="for-redact">塗りの色
     <select id="prop-redact">
       <option value="black">黒</option>
@@ -102,6 +101,10 @@
   <span class="propbar-hint hint-redact">ドラッグで範囲を指定(続けて指定できます)/ 保存すると範囲内の文字・画像を PDF から削除 / Esc で終了</span>
   <span class="propbar-hint hint-text">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
   <span class="propbar-hint hint-placing">ページをクリックして押す(続けて押せます)/ Esc で終了</span>
+  <span class="propbar-hint hint-callout-new">指したい場所からドラッグして、文字を置く場所で放す / Esc で終了</span>
+  <span class="propbar-hint hint-callout">ダブルクリックで文字を修正 / ドラッグで移動 / 先の丸をドラッグで指す場所を変更</span>
+  <span class="propbar-hint hint-drawing">ドラッグで描く(続けて描けます)/ Esc で終了</span>
+  <span class="propbar-hint hint-shape">ドラッグで移動 / 丸をドラッグで形を変更</span>
   <span class="propbar-hint hint-stamp">ドラッグで移動 / 右下の角をドラッグで大きさ・幅を変更</span>
 </div></div>
 
@@ -180,6 +183,31 @@
     <div id="drop-overlay" hidden><div>ここに PDF を放して開く</div></div>
   </main>
 
+  <aside id="toolrail" aria-label="編集の道具">
+    <button id="btn-text" class="rail-btn" title="文字を入れる(ページ上の入れたい場所をクリック)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 7V5h12v2M12 5v14M9 19h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>文字</span>
+    </button>
+    <button id="btn-callout" class="rail-btn" title="吹き出し(指したい場所からドラッグして、文字を置く場所で放す)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v10h-9l-4 4v-4H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>吹き出し</span>
+    </button>
+    <button id="btn-shape" class="rail-btn" title="図形(線・矢印・四角・丸。ドラッグで描く)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h10v10H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg><span>図形</span>
+    </button>
+    <button id="btn-stamp" class="rail-btn" title="スタンプを押す(日付・定型・画像)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4h4v6l4 4v3H6v-3l4-4zM5 20h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>スタンプ</span>
+    </button>
+    <button id="btn-redact" class="rail-btn" title="墨消し(ドラッグで範囲を指定。保存すると範囲内の文字・画像を PDF から削除)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h18v6H3z" fill="currentColor"/></svg><span>墨消し</span>
+    </button>
+    <div class="rail-sep"></div>
+    <button id="btn-undo" class="rail-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7L5 11l4 4M5 11h9a5 5 0 0 1 0 10h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>戻す</span>
+    </button>
+    <button id="btn-redo" class="rail-btn" title="やり直す (Ctrl+Y)" aria-label="やり直す" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7l4 4-4 4M19 11h-9a5 5 0 0 0 0 10h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>やり直す</span>
+    </button>
+  </aside>
+
   <section id="grid" hidden aria-label="ページ一覧">
     <header id="grid-head">
       <strong>ページ一覧</strong>
@@ -241,6 +269,12 @@
 <div id="save-pop" hidden>
   <label class="secure-toggle"><input id="secure-toggle" type="checkbox" checked> 保存時に作成者などの情報を消す</label>
   <p>保存する PDF から、文書のプロパティ(作成者・タイトル・作成ソフト・作成日時など)と、追記で残った古い版の中身を消します。しおりとページの内容は変わりません。分割保存にも適用されます。</p>
+</div>
+<div id="shape-pop" hidden>
+  <button type="button" class="shape-item" data-shape="line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L20 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>線</span></button>
+  <button type="button" class="shape-item" data-shape="arrow"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L19 5M11 5h8v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>矢印</span></button>
+  <button type="button" class="shape-item" data-shape="rect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>四角</span></button>
+  <button type="button" class="shape-item" data-shape="ellipse"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="8.5" ry="6.5" fill="none" stroke="currentColor" stroke-width="2"/></svg><span>丸</span></button>
 </div>
 <div id="stamp-ghost" hidden><canvas></canvas></div>
 
@@ -324,6 +358,6 @@
 <input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
 <input id="insert-input" type="file" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.gif,.bmp,.tif,.tiff,.webp" multiple hidden>
 
-<script type="module" src="js/app.js?v=20"></script>
+<script type="module" src="js/app.js?v=21"></script>
 </body>
 </html>

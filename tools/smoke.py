@@ -149,13 +149,30 @@ def run(c):
     esc(); esc()
     check("文字を入れられる", c.ev("document.querySelectorAll('.ov').length") == 1)
 
-    r = json.loads(c.ev("(()=>{const b=document.querySelector('.page').getBoundingClientRect(); return JSON.stringify([b.left,b.top])})()"))
+    r = json.loads(c.ev("(()=>{const b=document.querySelector('.page').getBoundingClientRect(); return JSON.stringify([b.left,b.top,b.width])})()"))
     c.ev("document.getElementById('btn-redact').click()")
     time.sleep(0.3)
-    # 1 ページ目の "Line 10" の行を覆う (幅表示・1280x860 のときの位置)
-    drag(r[0] + 90, r[1] + 522, r[0] + 900, r[1] + 548)
+    # 1 ページ目の "Line 10" の行を覆う (ページの幅が 1040px のときの位置を、いまの幅に合わせる)
+    k = r[2] / 1040
+    drag(r[0] + 90 * k, r[1] + 522 * k, r[0] + 900 * k, r[1] + 548 * k)
     esc(); esc()
     check("墨消しの範囲を置ける", c.ev("document.querySelectorAll('.ov').length") == 2)
+
+    # ---- 図形・吹き出し
+    check("編集の道具の列が出ている", c.ev("getComputedStyle(document.getElementById('toolrail')).display") == "flex")
+    c.ev("document.getElementById('btn-shape').click()")
+    c.ev("document.querySelector('.shape-item[data-shape=arrow]').click()")
+    time.sleep(0.2)
+    drag(r[0] + 200 * k, r[1] + 700 * k, r[0] + 400 * k, r[1] + 760 * k)
+    esc(); esc()
+    check("図形(矢印)を描ける", c.ev("document.querySelectorAll('.ov.shape').length") == 1)
+    c.ev("document.getElementById('btn-callout').click()")
+    time.sleep(0.2)
+    drag(r[0] + 500 * k, r[1] + 700 * k, r[0] + 620 * k, r[1] + 760 * k)
+    time.sleep(0.3)
+    c.call("Input.insertText", text="吹き出し TEST")
+    esc(); esc()
+    check("吹き出しを置ける", c.ev("document.querySelectorAll('.ov.callout').length") == 1)
 
     # ---- ページ操作
     goto(2)
@@ -202,6 +219,7 @@ def run(c):
     # 挿入した ins9.pdf の 1 ページ目にも同じ文言があるので、回数で確かめる (元は 2 回ずつ)
     count = lambda n: len(re.findall(rb"Line %d: \w+ ipsum dolor sit amet, page 1 sample" % n, text))
     check("墨消しした行が保存ファイルから消えている", count(10) == 1, count(10))
+    check("図形と吹き出しの枠が線のまま保存されている", text.count(b"1 j 1 J") == 2, text.count(b"1 j 1 J"))
     check("離れた行は残っている", count(5) == 2 and count(20) == 2, (count(5), count(20)))
     check("削除したページの中身が残っていない", b"Page 3 of 40" not in text and b"Page 4 of 40" not in text)
 

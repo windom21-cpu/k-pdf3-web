@@ -601,6 +601,10 @@ function exportWithOverlays(items, images, pages, secure) {
             if (hex) {
               ops += `q BT /${fontName} ${num(it.size)} Tf ${it.color.map(num).join(" ")} rg 0 Tr ${tm.map(num).join(" ")} Tm <${hex}> Tj ET Q\n`;
             }
+          } else if (it.vpath) {
+            // 図形・吹き出しの枠: 表示座標で書かれた描画命令を、PDF の座標に直して置く
+            const pm = mupdf.Matrix.concat([1, 0, 0, 1, bounds[0], bounds[1]], inv);
+            ops += `q ${pm.map(num).join(" ")} cm\n${it.ops}Q\n`;
           } else if (it.fill) {
             ops += `q ${it.fill.map(num).join(" ")} rg ${m.map(num).join(" ")} cm 0 0 1 1 re f Q\n`;
           } else {

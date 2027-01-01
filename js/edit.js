@@ -11,6 +11,12 @@
 //                  props { kind: "image", assetId }
 //   type "redaction" : props { color: "black" | "white" }
 //                  保存するとき、範囲内の文字・画像を PDF の中身から削除する (pdf-worker.js)
+//   type "shape" : props { kind: "line" | "arrow" | "rect" | "ellipse", color, width }
+//                  線と矢印は、枠の内側 (linePad だけ内側) の角から角へ引く。props { sx, sy } が始点の角。
+//                  図形は向きを持たない (ページを回したら枠と角を回すだけ。ov.rot は付けない)
+//   type "callout" : props { text, fontSize, fontId, color, pad, tip: { x, y } }
+//                  x, y, w, h は文字の枠。tip は指している場所 (ページ上の座標。枠を動かしても動かない)
+//                  図形と吹き出しの枠は、保存するとき画像ではなく線のまま PDF に書く (pathItem)
 //
 // 画面に出す内容と保存する内容は、同じ関数 (drawOverlay) で canvas に描く。
 // 画面と保存結果で位置や改行がずれないようにするため。
@@ -18,6 +24,8 @@
 const $ = (id) => document.getElementById(id);
 
 const PAD = 2; // 文字枠と文字の間 (pt)
+const CPAD = 4; // 吹き出しの枠と文字の間 (pt)
+const CALLOUT_LW = 0.9; // 吹き出しの枠の太さ (pt)
 const LINE_H = 1.3;
 const EXPORT_DPI = 900; // アプリ版と同じ解像度で焼き込む
 const EXPORT_MAX_PX = 8192;
@@ -108,7 +116,10 @@ let docKey = null;
 let sources = []; // 挿入した PDF [{ name, file, start, count }] (読み込んだ順。再読み込み後の復元に使う)
 let selectedId = null;
 let editing = null; // { ov, textarea, before, isNew }
-let tool = "select"; // "select" | "text" | "stamp" | "redact"
+let tool = "select"; // "select" | "text" | "stamp" | "redact" | "shape" | "callout"
+let shapeKind = "arrow"; // これから描く図形
+const shapeDefaults = { color: "red", width: 1.5 };
+const calloutDefaults = { fontId: "mincho", fontSize: 11, color: "red" };
 let redactColor = "black";
 let stampSpec = null; // これから押すスタンプ { w, h, props }
 let undoStack = [];
@@ -173,15 +184,20 @@ function drawRuns(ctx, r, cx, y) {
   }
 }
 
+const padOf = (ov) => ov.props.pad ?? PAD;
+const isTexty = (ov) => ov.type === "text" || ov.type === "callout";
+
 function measure(ov) {
-  if (ov.type !== "text") return;
+  if (!isTexty(ov)) return;
   const p = ov.props;
+  const pad = padOf(ov);
   measureCtx.font = fontCss(p, 100);
   let maxW = 0;
   const lines = p.text.split("\n");
   for (const line of lines) maxW = Math.max(maxW, measureCtx.measureText(line).width);
-  const w = (maxW / 100) * p.fontSize + PAD * 2;
-  const h = lines.length * LINE_H * p.fontSize + PAD * 2;
+  let w = (maxW / 100) * p.fontSize + pad * 2;
+  if (ov.type === "callout") w = Math.max(w, p.fontSize * 2 + pad * 2);
+  const h = lines.length * LINE_H * p.fontSize + pad * 2;
   const swap = ov.rot === 90 || ov.rot === 270;
   ov.w = swap ? h : w;
   ov.h = swap ? w : h;
@@ -202,9 +218,209 @@ function drawText(ctx, ov) {
   const asc = m.fontBoundingBoxAscent ?? p.fontSize * 0.88;
   const desc = m.fontBoundingBoxDescent ?? p.fontSize * 0.12;
   const lineH = LINE_H * p.fontSize;
+  const pad = padOf(ov);
   p.text.split("\n").forEach((line, i) => {
-    ctx.fillText(line, PAD, PAD + i * lineH + (lineH - (asc + desc)) / 2 + asc);
+    ctx.fillText(line, pad, pad + i * lineH + (lineH - (asc + desc)) / 2 + asc);
   });
+}
+
+// ---------------------------------------------------------------- 図形・吹き出しの形
+// 形は「線の部品の並び」(parts) にして、画面 (canvas) と保存 (PDF の描画命令) の両方で同じものを使う。
+
+const linePad = (lw) => lw * 2.5 + 3; // 線・矢印の枠の余白 (矢じりと線の太さが収まる幅)
+const isLine = (ov) => ov.type === "shape" && (ov.props.kind === "line" || ov.props.kind === "arrow");
+
+/** 線・矢印の両端 (ページ上の座標)。 */
+function lineEnds(ov) {
+  const P = linePad(ov.props.width);
+  const iw = Math.max(0, ov.w - 2 * P);
+  const ih = Math.max(0, ov.h - 2 * P);
+  const { sx, sy } = ov.props;
+  return [
+    [ov.x + P + sx * iw, ov.y + P + sy * ih],
+    [ov.x + P + (1 - sx) * iw, ov.y + P + (1 - sy) * ih],
+  ];
+}
+function setLineEnds(ov, a, b) {
+  const P = linePad(ov.props.width);
+  ov.x = Math.min(a[0], b[0]) - P;
+  ov.y = Math.min(a[1], b[1]) - P;
+  ov.w = Math.abs(a[0] - b[0]) + 2 * P;
+  ov.h = Math.abs(a[1] - b[1]) + 2 * P;
+  ov.props.sx = a[0] <= b[0] ? 0 : 1;
+  ov.props.sy = a[1] <= b[1] ? 0 : 1;
+}
+
+// 回す前の向きでの位置 (x, y) ⇔ いまの枠の中での位置。drawOverlay の回し方と同じ。
+function toRot(ov, x, y) {
+  const r = ov.rot || 0;
+  if (r === 90) return [ov.w - y, x];
+  if (r === 180) return [ov.w - x, ov.h - y];
+  if (r === 270) return [y, ov.h - x];
+  return [x, y];
+}
+function fromRot(ov, rx, ry) {
+  const r = ov.rot || 0;
+  if (r === 90) return [ry, ov.w - rx];
+  if (r === 180) return [ov.w - rx, ov.h - ry];
+  if (r === 270) return [ov.h - ry, rx];
+  return [rx, ry];
+}
+
+/** 形の部品。座標は「回す前の向き」の枠の左上原点。ov は実物 (回した後の枠を持つ) を渡す。 */
+function shapeParts(ov) {
+  const p = ov.props;
+  const swap = ov.rot === 90 || ov.rot === 270;
+  const w = swap ? ov.h : ov.w;
+  const h = swap ? ov.w : ov.h;
+  const color = COLORS[p.color] || COLORS.black;
+  if (ov.type === "callout") {
+    const [tx, ty] = fromRot(ov, p.tip.x - ov.x, p.tip.y - ov.y);
+    const pts = [];
+    const inside = tx >= 0 && tx <= w && ty >= 0 && ty <= h;
+    const dx = tx - w / 2;
+    const dy = ty - h / 2;
+    const horiz = Math.abs(dx) * h > Math.abs(dy) * w; // 左右の辺から出る
+    const side = inside ? "" : horiz ? (dx > 0 ? "right" : "left") : dy > 0 ? "bottom" : "top";
+    const len = horiz ? h : w;
+    const bw = Math.min(p.fontSize * 0.9, len * 0.6);
+    const clampBase = (v) => Math.min(Math.max(v, bw / 2 + 1), len - bw / 2 - 1);
+    const y0 = horiz ? clampBase(h / 2 + (dy * (w / 2)) / Math.abs(dx)) : 0;
+    const x0 = !horiz && !inside ? clampBase(w / 2 + (dx * (h / 2)) / Math.abs(dy)) : 0;
+    pts.push([0, 0]);
+    if (side === "top") pts.push([x0 - bw / 2, 0], [tx, ty], [x0 + bw / 2, 0]);
+    pts.push([w, 0]);
+    if (side === "right") pts.push([w, y0 - bw / 2], [tx, ty], [w, y0 + bw / 2]);
+    pts.push([w, h]);
+    if (side === "bottom") pts.push([x0 + bw / 2, h], [tx, ty], [x0 - bw / 2, h]);
+    pts.push([0, h]);
+    if (side === "left") pts.push([0, y0 + bw / 2], [tx, ty], [0, y0 - bw / 2]);
+    return [{ d: [...pts.map((q, i) => [i ? "L" : "M", q[0], q[1]]), ["Z"]], fill: "#ffffff", stroke: color, lw: CALLOUT_LW }];
+  }
+  const lw = p.width;
+  if (p.kind === "rect") {
+    const i = lw / 2;
+    return [{ d: [["M", i, i], ["L", w - i, i], ["L", w - i, h - i], ["L", i, h - i], ["Z"]], stroke: color, lw }];
+  }
+  if (p.kind === "ellipse") {
+    const cx = w / 2;
+    const cy = h / 2;
+    const rx = Math.max(0.1, (w - lw) / 2);
+    const ry = Math.max(0.1, (h - lw) / 2);
+    const k = 0.5522848;
+    return [
+      {
+        d: [
+          ["M", cx + rx, cy],
+          ["C", cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry],
+          ["C", cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy],
+          ["C", cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry],
+          ["C", cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy],
+          ["Z"],
+        ],
+        stroke: color,
+        lw,
+      },
+    ];
+  }
+  // 線・矢印
+  const [ea, eb] = lineEnds(ov);
+  const a = [ea[0] - ov.x, ea[1] - ov.y];
+  const b = [eb[0] - ov.x, eb[1] - ov.y];
+  if (p.kind !== "arrow") return [{ d: [["M", ...a], ["L", ...b]], stroke: color, lw }];
+  const dist = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+  const ux = (b[0] - a[0]) / dist;
+  const uy = (b[1] - a[1]) / dist;
+  const L = Math.min(lw * 4 + 5, dist * 0.6); // 矢じりの長さ
+  const W = (lw * 1.6 + 2.2) * (L / (lw * 4 + 5)); // 矢じりの半分の幅
+  const base = [b[0] - ux * L, b[1] - uy * L];
+  return [
+    { d: [["M", ...a], ["L", b[0] - ux * L * 0.8, b[1] - uy * L * 0.8]], stroke: color, lw },
+    { d: [["M", ...b], ["L", base[0] - uy * W, base[1] + ux * W], ["L", base[0] + uy * W, base[1] - ux * W], ["Z"]], fill: color },
+  ];
+}
+
+function drawParts(ctx, parts) {
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  for (const part of parts) {
+    ctx.beginPath();
+    for (const c of part.d) {
+      if (c[0] === "M") ctx.moveTo(c[1], c[2]);
+      else if (c[0] === "L") ctx.lineTo(c[1], c[2]);
+      else if (c[0] === "C") ctx.bezierCurveTo(c[1], c[2], c[3], c[4], c[5], c[6]);
+      else ctx.closePath();
+    }
+    if (part.fill) {
+      ctx.fillStyle = part.fill;
+      ctx.fill();
+    }
+    if (part.stroke) {
+      ctx.strokeStyle = part.stroke;
+      ctx.lineWidth = part.lw;
+      ctx.stroke();
+    }
+  }
+}
+
+/** 保存用: 形を PDF の描画命令にする (座標は表示どおりのページ左上原点。worker が PDF の座標に直す)。 */
+function pathItem(ov, at) {
+  const n = (v) => String(Math.round(v * 1000) / 1000);
+  const rot = ov.rot || 0;
+  const th = (rot * Math.PI) / 180;
+  const cos = Math.round(Math.cos(th));
+  const sin = Math.round(Math.sin(th));
+  // drawOverlay と同じ回し方 (回す前の向きの枠 → いまの枠)
+  const tx = rot === 90 || rot === 180 ? ov.w : 0;
+  const ty = rot === 180 || rot === 270 ? ov.h : 0;
+  let ops = `${cos} ${sin} ${-sin} ${cos} ${n(ov.x + tx)} ${n(ov.y + ty)} cm 1 j 1 J\n`;
+  for (const part of shapeParts(ov)) {
+    if (part.fill) ops += hexRgb(part.fill).map(n).join(" ") + " rg ";
+    if (part.stroke) ops += hexRgb(part.stroke).map(n).join(" ") + ` RG ${n(part.lw)} w `;
+    for (const c of part.d) {
+      if (c[0] === "M") ops += `${n(c[1])} ${n(c[2])} m `;
+      else if (c[0] === "L") ops += `${n(c[1])} ${n(c[2])} l `;
+      else if (c[0] === "C") ops += c.slice(1).map(n).join(" ") + " c ";
+      else ops += "h ";
+    }
+    ops += (part.fill && part.stroke ? "B" : part.fill ? "f" : "S") + "\n";
+  }
+  return { page: at, vpath: true, ops, x: 0, y: 0, w: 0, h: 0 };
+}
+
+/** 図形の線の近くか (ページ上の座標)。枠の四角の中でも、線から離れた所は下のものを選べるようにする。 */
+function hitShape(ov, px, py, tol) {
+  const p = ov.props;
+  tol += p.width / 2;
+  if (isLine(ov)) {
+    const [a, b] = lineEnds(ov);
+    const vx = b[0] - a[0];
+    const vy = b[1] - a[1];
+    const t = Math.min(1, Math.max(0, ((px - a[0]) * vx + (py - a[1]) * vy) / (vx * vx + vy * vy || 1)));
+    return Math.hypot(px - (a[0] + vx * t), py - (a[1] + vy * t)) <= tol;
+  }
+  const x = px - ov.x;
+  const y = py - ov.y;
+  if (p.kind === "rect") {
+    const inOuter = x >= -tol && x <= ov.w + tol && y >= -tol && y <= ov.h + tol;
+    const inInner = x > tol && x < ov.w - tol && y > tol && y < ov.h - tol;
+    return inOuter && !inInner;
+  }
+  const nx = x - ov.w / 2;
+  const ny = y - ov.h / 2;
+  const e = (rx, ry) => (rx <= 0 || ry <= 0 ? 0 : (nx * nx) / (rx * rx) + (ny * ny) / (ry * ry));
+  const outer = e(ov.w / 2 + tol, ov.h / 2 + tol);
+  const inner = e(ov.w / 2 - tol, ov.h / 2 - tol);
+  return outer <= 1 && (inner === 0 || inner > 1);
+}
+
+/** 枠の外にはみ出して描く分 (吹き出しの先)。いまの枠の向きで返す。 */
+function extentOf(ov) {
+  if (ov.type !== "callout") return { l: 0, t: 0, r: 0, b: 0 };
+  const tx = ov.props.tip.x - ov.x;
+  const ty = ov.props.tip.y - ov.y;
+  const m = 2;
+  return { l: Math.max(0, -tx) + m, t: Math.max(0, -ty) + m, r: Math.max(0, tx - ov.w) + m, b: Math.max(0, ty - ov.h) + m };
 }
 
 function drawTextStamp(ctx, ov) {
@@ -250,12 +466,17 @@ function drawOverlay(ctx, ov) {
   else if (ov.rot === 180) ctx.translate(w0, h0);
   else ctx.translate(0, w0);
   ctx.rotate((ov.rot * Math.PI) / 180);
-  drawUpright(ctx, { ...ov, w: w0, h: h0, rot: 0 });
+  drawUpright(ctx, { ...ov, w: w0, h: h0, rot: 0 }, ov);
   ctx.restore();
 }
 
-function drawUpright(ctx, ov) {
+function drawUpright(ctx, ov, real = ov) {
   if (ov.type === "text") return drawText(ctx, ov);
+  if (ov.type === "shape") return drawParts(ctx, shapeParts(real));
+  if (ov.type === "callout") {
+    drawParts(ctx, shapeParts(real));
+    return drawText(ctx, ov);
+  }
   if (ov.type === "stamp" && ov.props.kind === "text-frame") return drawTextStamp(ctx, ov);
   if (ov.type === "redaction") {
     ctx.fillStyle = ov.props.color === "white" ? "#ffffff" : "#000000";
@@ -272,10 +493,11 @@ function drawUpright(ctx, ov) {
 }
 
 function renderToCanvas(canvas, ov, scale) {
-  canvas.width = Math.max(1, Math.ceil(ov.w * scale));
-  canvas.height = Math.max(1, Math.ceil(ov.h * scale));
+  const e = extentOf(ov);
+  canvas.width = Math.max(1, Math.ceil((ov.w + e.l + e.r) * scale));
+  canvas.height = Math.max(1, Math.ceil((ov.h + e.t + e.b) * scale));
   const ctx = canvas.getContext("2d");
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.setTransform(scale, 0, 0, scale, e.l * scale, e.t * scale);
   drawOverlay(ctx, ov);
 }
 
@@ -477,17 +699,42 @@ function buildLayer(i, p) {
     if (ov.page !== pid) continue;
     const selected = ov.id === selectedId;
     const el = document.createElement("div");
-    el.className = "ov" + (selected ? " selected" : "") + (ov.type === "redaction" ? ` redact ${ov.props.color}` : "");
+    el.className =
+      "ov" + (selected ? " selected" : "") + (ov.type === "redaction" ? ` redact ${ov.props.color}` : "") + (ov.type === "shape" ? " shape" : "") + (ov.type === "callout" ? " callout" : "");
     el.dataset.id = ov.id;
     el.style.left = ov.x * z + "px";
     el.style.top = ov.y * z + "px";
     el.style.width = ov.w * z + "px";
     el.style.height = ov.h * z + "px";
-    if (editing && editing.ov.id === ov.id) el.style.visibility = "hidden";
+    const isEditing = editing && editing.ov.id === ov.id;
+    if (isEditing && ov.type === "text") el.style.visibility = "hidden";
     const canvas = document.createElement("canvas");
-    renderToCanvas(canvas, ov, z * dpr);
+    // 入力中の吹き出しは、枠だけ描く (文字は入力欄が出している)
+    renderToCanvas(canvas, isEditing ? { ...ov, props: { ...ov.props, text: "" } } : ov, z * dpr);
+    if (ov.type === "callout") {
+      const ex = extentOf(ov);
+      canvas.style.left = -ex.l * z + "px";
+      canvas.style.top = -ex.t * z + "px";
+      canvas.style.width = (ov.w + ex.l + ex.r) * z + "px";
+      canvas.style.height = (ov.h + ex.t + ex.b) * z + "px";
+    }
     el.appendChild(canvas);
-    if (selected && (ov.type === "stamp" || ov.type === "redaction")) {
+    // 線の両端・吹き出しの先を動かす丸
+    const addPt = (end, x, y) => {
+      const pt = document.createElement("div");
+      pt.className = "ov-pt";
+      pt.dataset.end = end;
+      pt.style.left = (x - ov.x) * z + "px";
+      pt.style.top = (y - ov.y) * z + "px";
+      el.appendChild(pt);
+    };
+    if (selected && isLine(ov)) {
+      const [a, b] = lineEnds(ov);
+      addPt("a", a[0], a[1]);
+      addPt("b", b[0], b[1]);
+    }
+    if (selected && ov.type === "callout" && !isEditing) addPt("tip", ov.props.tip.x, ov.props.tip.y);
+    if (selected && (ov.type === "stamp" || ov.type === "redaction" || (ov.type === "shape" && !isLine(ov)))) {
       const handle = document.createElement("div");
       handle.className = "ov-handle";
       handle.title = "ドラッグで大きさを変える";
@@ -521,7 +768,7 @@ function placeTextarea() {
   s.top = ov.y * z + "px";
   s.font = fontCss(p, p.fontSize * z);
   s.lineHeight = String(LINE_H);
-  s.padding = PAD * z + "px";
+  s.padding = padOf(ov) * z + "px";
   s.color = COLORS[p.color] || COLORS.black;
   s.width = (ov.w + p.fontSize * 1.5) * z + "px";
   s.height = ov.h * z + "px";
@@ -529,7 +776,7 @@ function placeTextarea() {
 
 function startEditing(ov, isNew) {
   commitEditing();
-  if (!ov || ov.type !== "text") return;
+  if (!ov || !isTexty(ov)) return;
   if (ov.rot) {
     api.toast("ページを回転する前に入れた文字は修正できません。削除して入れ直してください。");
     return;
@@ -549,7 +796,8 @@ function startEditing(ov, isNew) {
   textarea.addEventListener("input", () => {
     ov.props.text = textarea.value;
     measure(ov);
-    placeTextarea();
+    if (ov.type === "callout") buildLayer(disp(ov), p); // 枠の大きさを文字に合わせて描き直す
+    else placeTextarea();
   });
   textarea.addEventListener("keydown", (e) => {
     if (e.isComposing) return; // 日本語変換中の Enter / Esc は変換に使う
@@ -775,6 +1023,10 @@ function setTool(name) {
   document.body.classList.toggle("tool-text", name === "text");
   document.body.classList.toggle("tool-stamp", name === "stamp");
   document.body.classList.toggle("tool-redact", name === "redact");
+  document.body.classList.toggle("tool-shape", name === "shape");
+  document.body.classList.toggle("tool-callout", name === "callout");
+  $("btn-shape").classList.toggle("active", name === "shape");
+  $("btn-callout").classList.toggle("active", name === "callout");
   $("btn-redact").classList.toggle("active", name === "redact");
   $("btn-text").classList.toggle("active", name === "text");
   $("btn-stamp").classList.toggle("active", name === "stamp");
@@ -804,6 +1056,10 @@ function updateBars() {
   const kind = ov
     ? ov.type === "text"
       ? "text"
+      : ov.type === "callout"
+        ? "callout"
+        : ov.type === "shape"
+          ? "shape"
       : ov.type === "redaction"
         ? "redact"
         : ov.props.kind === "image"
@@ -815,18 +1071,23 @@ function updateBars() {
         ? "placing"
         : tool === "redact"
           ? "redact"
-          : "";
+          : tool === "callout"
+            ? "callout-new"
+            : tool === "shape"
+              ? "drawing"
+              : "";
   if (kind === "redact") $("prop-redact").value = ov ? ov.props.color : redactColor;
   const bar = $("propbar");
   // 帯はページの右上に浮かせてある (高さを取らない)。何も選んでいないとき (idle) は CSS で隠す
   bar.hidden = !api.state.doc;
   bar.dataset.kind = kind || "idle";
-  const src = ov ? ov.props : defaults;
-  if (kind === "text") {
+  const src = ov ? ov.props : tool === "callout" ? calloutDefaults : tool === "shape" ? shapeDefaults : defaults;
+  if (kind === "text" || kind === "callout" || kind === "callout-new") {
     $("prop-font").value = src.fontId;
     $("prop-size").value = String(src.fontSize);
   }
-  if (kind === "text" || kind === "stamp") $("prop-color").value = src.color;
+  if (kind && kind !== "redact" && kind !== "image" && kind !== "placing") $("prop-color").value = src.color;
+  if (kind === "shape" || kind === "drawing") $("prop-width").value = String(src.width);
   if (kind === "stamp") $("prop-stampfont").value = src.font || "gothic";
   $("btn-delete").disabled = !ov;
   $("btn-undo").disabled = !undoStack.length;
@@ -837,19 +1098,30 @@ function updateBars() {
 
 function applyProp(key, value) {
   const ov = byId(selectedId);
-  if ((!ov || ov.type === "text") && key !== "font") defaults[key] = value;
+  if (key !== "font") {
+    // 次に書くものにも同じ設定を使う (文字・吹き出し・図形で別々に覚える)
+    const kindOf = ov ? ov.type : tool;
+    const d = kindOf === "callout" ? calloutDefaults : kindOf === "shape" ? shapeDefaults : !ov || ov.type === "text" ? defaults : null;
+    if (d) d[key] = value;
+  }
   if (!ov) return;
   if (editing && editing.ov === ov) {
     ov.props[key] = value;
     measure(ov);
-    placeTextarea();
+    if (ov.type === "callout") buildLayer(disp(ov), api.state.pages.get(disp(ov)));
+    else placeTextarea();
     editing.textarea.focus();
     return;
   }
   if (ov.type === "redaction") return;
   if (ov.type === "stamp" && (ov.props.kind !== "text-frame" || (key !== "color" && key !== "font"))) return;
   mutate(() => {
-    ov.props[key] = value;
+    if (isLine(ov) && key === "width") {
+      // 太さで枠の余白が変わるので、両端の位置を保ったまま枠を作り直す
+      const [a, b] = lineEnds(ov);
+      ov.props.width = value;
+      setLineEnds(ov, a, b);
+    } else ov.props[key] = value;
     measure(ov);
   });
 }
@@ -870,12 +1142,103 @@ function deleteSelected() {
 
 let drag = null;
 
+/** ポインタの下にある書き込み。図形は線の近くだけを当たりにして、外れたら下のものを探す。 */
+function ovElAt(e) {
+  if (e.target.closest?.(".ov-pt, .ov-handle")) return e.target.closest(".ov");
+  for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
+    const ovEl = el.closest?.(".ov");
+    if (!ovEl) {
+      if (el.classList?.contains("page")) break;
+      continue;
+    }
+    const ov = byId(ovEl.dataset.id);
+    if (!ov) continue;
+    if (ov.type !== "shape") return ovEl;
+    const pageEl = ovEl.closest(".page");
+    const rect = pageEl.getBoundingClientRect();
+    const z = api.pageZoom(Number(pageEl.dataset.page));
+    if (hitShape(ov, (e.clientX - rect.left) / z, (e.clientY - rect.top) / z, 5 / z)) return ovEl;
+  }
+  return null;
+}
+
+/** 描いている途中の図形・吹き出し (まだ overlays には入れない)。 */
+function draftOverlay(d, e) {
+  const cl = (v, max) => Math.min(Math.max(0, v), max);
+  const W = api.pageW(d.page);
+  const H = api.pageH(d.page);
+  const a = [cl(d.p0[0], W), cl(d.p0[1], H)];
+  let b = [cl((e.clientX - d.rect.left) / d.z, W), cl((e.clientY - d.rect.top) / d.z, H)];
+  const id = d.ov?.id || crypto.randomUUID();
+  const page = api.pageId(d.page);
+  if (d.mode === "callout-new") {
+    const props = { text: "", ...calloutDefaults, pad: CPAD, tip: { x: a[0], y: a[1] } };
+    const ov = { id, page, type: "callout", x: 0, y: 0, w: 0, h: 0, props };
+    measure(ov);
+    if (!d.moved) b = [a[0] + 28, a[1] - 40]; // クリックだけのときは、右上に置く
+    ov.x = cl(b[0], Math.max(0, W - ov.w - 40));
+    ov.y = cl(b[1] - ov.h / 2, Math.max(0, H - ov.h));
+    return ov;
+  }
+  const props = { kind: shapeKind, ...shapeDefaults };
+  const ov = { id, page, type: "shape", x: 0, y: 0, w: 0, h: 0, props };
+  if (isLine(ov)) {
+    if (e.shiftKey) {
+      // Shift: 水平か垂直にそろえる
+      if (Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1])) b[1] = a[1];
+      else b[0] = a[0];
+    }
+    setLineEnds(ov, a, b);
+  } else {
+    if (e.shiftKey) {
+      // Shift: 正方形・正円
+      const side = Math.min(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]));
+      b = [a[0] + Math.sign(b[0] - a[0]) * side, a[1] + Math.sign(b[1] - a[1]) * side];
+    }
+    Object.assign(ov, { x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) });
+  }
+  return ov;
+}
+
+function showDraft(d) {
+  const ov = d.ov;
+  const z = d.z;
+  const ex = extentOf(ov);
+  const s = d.box.style;
+  s.left = (ov.x - ex.l) * z + "px";
+  s.top = (ov.y - ex.t) * z + "px";
+  const canvas = d.box.firstElementChild;
+  renderToCanvas(canvas, ov, z * Math.min(window.devicePixelRatio || 1, 3));
+  canvas.style.width = (ov.w + ex.l + ex.r) * z + "px";
+  canvas.style.height = (ov.h + ex.t + ex.b) * z + "px";
+}
+
 function onPointerDown(e) {
   if (!api.state.doc || e.button !== 0) return;
   if (e.target.closest(".ov-edit")) return;
   const pageEl = e.target.closest(".page");
 
-  const onSelected = e.target.closest(".ov.selected");
+  const hitEl = ovElAt(e);
+  const onSelected = hitEl && hitEl.classList.contains("selected") ? hitEl : null;
+  const pagePoint = () => {
+    const i = Number(pageEl.dataset.page);
+    const rect = pageEl.getBoundingClientRect();
+    const z = api.pageZoom(i);
+    return { i, rect, z, x: (e.clientX - rect.left) / z, y: (e.clientY - rect.top) / z };
+  };
+  if ((tool === "shape" || tool === "callout") && !onSelected) {
+    if (!pageEl) return;
+    e.preventDefault();
+    commitEditing();
+    const q = pagePoint();
+    const box = document.createElement("div");
+    box.className = "ov-draft";
+    box.appendChild(document.createElement("canvas"));
+    pageEl.appendChild(box);
+    drag = { mode: tool === "shape" ? "shape-new" : "callout-new", page: q.i, rect: q.rect, z: q.z, box, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, moved: false, ov: null, p0: [q.x, q.y] };
+    if (selectedId) select(null);
+    return;
+  }
   if (tool === "redact" && !onSelected) {
     if (!pageEl) return;
     e.preventDefault();
@@ -899,14 +1262,16 @@ function onPointerDown(e) {
     return; // 続けて押せるよう、スタンプのままにする (Esc で終了)
   }
 
-  const ovEl = e.target.closest(".ov");
+  const ovEl = hitEl;
   if (ovEl) {
     const ov = byId(ovEl.dataset.id);
     if (!ov) return;
     commitEditing();
     e.preventDefault();
     const base = { ov, startX: e.clientX, startY: e.clientY, moved: false, pointerId: e.pointerId };
-    if (e.target.classList.contains("ov-handle")) {
+    if (e.target.classList.contains("ov-pt")) {
+      drag = { ...base, mode: "pt", end: e.target.dataset.end, before: JSON.stringify(ov) };
+    } else if (e.target.classList.contains("ov-handle")) {
       drag = { ...base, mode: "resize", w0: ov.w, h0: ov.h };
     } else {
       select(ov.id);
@@ -936,6 +1301,33 @@ function onPointerMove(e) {
   const dy = e.clientY - drag.startY;
   if (!drag.moved && Math.hypot(dx, dy) < 3) return;
   drag.moved = true;
+  if (drag.mode === "shape-new" || drag.mode === "callout-new") {
+    drag.ov = draftOverlay(drag, e);
+    showDraft(drag);
+    return;
+  }
+  if (drag.mode === "pt") {
+    // 線の端・吹き出しの先を動かす (動かしている間も描き直す。取り消し用の控えは放したときに作る)
+    const o = drag.ov;
+    const i = disp(o);
+    const pg = api.state.pages.get(i);
+    if (!pg) return;
+    const rect = pg.el.getBoundingClientRect();
+    const zz = api.pageZoom(i);
+    const px = Math.min(Math.max(0, (e.clientX - rect.left) / zz), api.pageW(i));
+    const py = Math.min(Math.max(0, (e.clientY - rect.top) / zz), api.pageH(i));
+    if (drag.end === "tip") o.props.tip = { x: px, y: py };
+    else {
+      const [a, b] = lineEnds(o);
+      if (drag.end === "a") setLineEnds(o, [px, py], b);
+      else setLineEnds(o, a, [px, py]);
+      // 端が入れ替わっても、つかんでいる端を追い続ける
+      const [na] = lineEnds(o);
+      drag.end = Math.hypot(na[0] - px, na[1] - py) < 0.01 ? "a" : "b";
+    }
+    buildLayer(i, pg);
+    return;
+  }
   if (drag.mode === "draw") {
     // ページの中に収めた矩形 (pt)
     const { rect, z, page } = drag;
@@ -955,14 +1347,15 @@ function onPointerMove(e) {
   const ov = drag.ov;
   const z = api.pageZoom(disp(ov));
   const el = document.querySelector(`.ov[data-id="${ov.id}"]`);
-  if (drag.mode === "resize" && ov.type === "redaction") {
-    // 墨消しは縦横を自由に変える
+  if (drag.mode === "resize" && (ov.type === "redaction" || ov.type === "shape")) {
+    // 墨消しと図形は縦横を自由に変える
     const w = Math.min(Math.max(2, drag.w0 + dx / z), api.pageW(disp(ov)) - ov.x);
     const h = Math.min(Math.max(2, drag.h0 + dy / z), api.pageH(disp(ov)) - ov.y);
     drag.free = { w, h };
     if (el) {
       el.style.width = w * z + "px";
       el.style.height = h * z + "px";
+      if (ov.type === "shape") renderToCanvas(el.firstElementChild, { ...ov, w, h }, z * Math.min(window.devicePixelRatio || 1, 3));
     }
     return;
   }
@@ -993,6 +1386,14 @@ function onPointerMove(e) {
   }
   drag.nx = Math.min(Math.max(0, drag.x0 + dx / z), Math.max(0, api.pageW(disp(ov)) - ov.w));
   drag.ny = Math.min(Math.max(0, drag.y0 + dy / z), Math.max(0, api.pageH(disp(ov)) - ov.h));
+  if (ov.type === "callout") {
+    // 吹き出しは、枠を動かしても指している場所は動かない。先の形が変わるので描き直す
+    ov.x = drag.nx;
+    ov.y = drag.ny;
+    const pg = api.state.pages.get(disp(ov));
+    if (pg) buildLayer(disp(ov), pg);
+    return;
+  }
   if (el) {
     el.style.left = drag.nx * z + "px";
     el.style.top = drag.ny * z + "px";
@@ -1003,6 +1404,33 @@ function onPointerUp(e) {
   if (!drag || e.pointerId !== drag.pointerId) return;
   const d = drag;
   drag = null;
+  if (d.mode === "shape-new" || d.mode === "callout-new") {
+    d.box.remove();
+    if (d.mode === "callout-new") {
+      const ov = draftOverlay(d, e);
+      overlays.push(ov);
+      startEditing(ov, true);
+      setTool("select");
+      return;
+    }
+    const ov = d.ov;
+    if (!d.moved || !ov) return;
+    const len = isLine(ov) ? Math.hypot(ov.w - 2 * linePad(ov.props.width), ov.h - 2 * linePad(ov.props.width)) : Math.min(ov.w, ov.h);
+    if (len < 3) return;
+    mutate(() => {
+      overlays.push(ov);
+      selectedId = ov.id;
+    });
+    return;
+  }
+  if (d.mode === "pt") {
+    if (!d.moved) return;
+    const after = JSON.stringify(d.ov);
+    Object.assign(d.ov, JSON.parse(d.before));
+    if (after === d.before) return refreshAll();
+    mutate(() => Object.assign(d.ov, JSON.parse(after)));
+    return;
+  }
   if (d.mode === "draw") {
     d.box.remove();
     if (!d.moved || !d.r || d.r.w < 2 || d.r.h < 2) return;
@@ -1046,6 +1474,11 @@ function onPointerUp(e) {
       }
     }
     return;
+  }
+  if (d.mode === "move") {
+    // (吹き出しは動かしている間に位置を書き換えているので、控えを取る前に戻す)
+    d.ov.x = d.x0;
+    d.ov.y = d.y0;
   }
   if (d.nx !== d.x0 || d.ny !== d.y0) {
     mutate(() => {
@@ -1101,6 +1534,22 @@ function rotatePages(delta) {
         if (delta === 90) Object.assign(ov, { x: H - y - h, y: x, w: h, h: w });
         else if (delta === 180) Object.assign(ov, { x: W - x - w, y: H - y - h });
         else Object.assign(ov, { x: y, y: W - x - w, w: h, h: w });
+        if (ov.type === "shape") {
+          // 図形は向きを持たない。線・矢印は、始点の角を回す
+          if (isLine(ov)) {
+            const { sx, sy } = ov.props;
+            if (delta === 90) Object.assign(ov.props, { sx: 1 - sy, sy: sx });
+            else if (delta === 180) Object.assign(ov.props, { sx: 1 - sx, sy: 1 - sy });
+            else Object.assign(ov.props, { sx: sy, sy: 1 - sx });
+          }
+          continue;
+        }
+        if (ov.type === "callout") {
+          const t = ov.props.tip;
+          if (delta === 90) ov.props.tip = { x: H - t.y, y: t.x };
+          else if (delta === 180) ov.props.tip = { x: W - t.x, y: H - t.y };
+          else ov.props.tip = { x: t.y, y: W - t.x };
+        }
         ov.rot = ((ov.rot || 0) + delta) % 360;
       }
     }
@@ -1328,7 +1777,7 @@ let vfontSent = false; // この起動中に worker へ渡したか
 let vfontSkip = false; // この起動中は「画像のまま」を選んだ
 let fontProceed = null;
 
-const isMinchoText = (ov) => ov.type === "text" && (ov.props.fontId || "mincho") === "mincho";
+const isMinchoText = (ov) => isTexty(ov) && (ov.props.fontId || "mincho") === "mincho";
 
 async function storeVectorFont(blob, name, index) {
   const bytes = await blob.arrayBuffer();
@@ -1450,8 +1899,8 @@ function vectorTextItems(ov, at) {
   const out = [];
   p.text.split("\n").forEach((line, i) => {
     if (!line) return;
-    const lx = PAD;
-    const ly = PAD + i * lineH + (lineH - (asc + desc)) / 2 + asc;
+    const lx = padOf(ov);
+    const ly = padOf(ov) + i * lineH + (lineH - (asc + desc)) / 2 + asc;
     // ページを回した後の書き込みは、drawOverlay と同じ向きに回す
     let x = lx;
     let y = ly;
@@ -1639,9 +2088,13 @@ async function exportPdf(order) {
       if (r.available) missing = new Set(r.missing);
     }
 
-    for (const ov of overlays) {
-      const at = indexOfId.get(ov.page) ?? -1;
+    for (const real of overlays) {
+      const at = indexOfId.get(real.page) ?? -1;
       if (at < 0) continue; // 削除したページ・このパートに入らないページの書き込み
+      // 図形と吹き出しの枠は、線のまま書く。吹き出しの文字は、この後「文字」と同じ扱いで入れる
+      if (real.type === "shape" || real.type === "callout") items.push(pathItem(real, at));
+      if (real.type === "shape") continue;
+      const ov = real.type === "callout" ? { ...real, type: "text" } : real;
       if (missing && isMinchoText(ov) && ![...ov.props.text].some((ch) => missing.has(ch))) {
         items.push(...vectorTextItems(ov, at));
         vectorCount++;
@@ -1873,6 +2326,63 @@ export function docClosed() {
   }
 }
 
+// 「編集」ボタン: 道具の列 (画面の右端) を出し入れする。状態は覚えておく
+const EDIT_KEY = "kpdf3web.editOpen";
+function initEditToggle() {
+  const apply = (on) => {
+    document.body.classList.toggle("edit-open", on);
+    $("btn-edit").classList.toggle("active", on);
+    $("btn-edit").setAttribute("aria-pressed", String(on));
+  };
+  apply(localStorage.getItem(EDIT_KEY) !== "0");
+  $("btn-edit").addEventListener("click", () => {
+    const on = !document.body.classList.contains("edit-open");
+    if (!on) {
+      // しまうときは、使いかけの道具を終わらせる
+      commitEditing();
+      closeStampPop();
+      $("shape-pop").hidden = true;
+      if (tool !== "select") setTool("select");
+    }
+    apply(on);
+    localStorage.setItem(EDIT_KEY, on ? "1" : "0");
+  });
+}
+
+// 「図形」: 線・矢印・四角・丸を選ぶ小窓
+function initShapePop() {
+  const pop = $("shape-pop");
+  const btn = $("btn-shape");
+  const close = () => {
+    pop.hidden = true;
+  };
+  btn.addEventListener("click", () => {
+    commitEditing();
+    closeStampPop();
+    if (!pop.hidden) return close();
+    if (tool === "shape") return setTool("select");
+    for (const b of pop.querySelectorAll(".shape-item")) b.classList.toggle("active", b.dataset.shape === shapeKind);
+    pop.hidden = false;
+    const r = btn.getBoundingClientRect();
+    pop.style.top = Math.max(8, Math.min(r.top, window.innerHeight - pop.offsetHeight - 8)) + "px";
+    pop.style.left = Math.max(8, r.left - pop.offsetWidth - 8) + "px";
+  });
+  pop.addEventListener("click", (e) => {
+    const b = e.target.closest(".shape-item");
+    if (!b) return;
+    shapeKind = b.dataset.shape;
+    close();
+    setTool("shape");
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!pop.hidden && !pop.contains(e.target) && !btn.contains(e.target)) close();
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !pop.hidden) close();
+  }, true);
+  window.addEventListener("resize", close);
+}
+
 // 「保存」の右の ▾: 保存時に情報を消すかどうかの設定を出す
 function initSavePop() {
   const pop = $("save-pop");
@@ -1928,6 +2438,14 @@ export function init(a) {
     closeStampPop();
     setTool(tool === "redact" ? "select" : "redact");
   });
+  $("btn-callout").addEventListener("click", () => {
+    commitEditing();
+    closeStampPop();
+    setTool(tool === "callout" ? "select" : "callout");
+  });
+  initShapePop();
+  initEditToggle();
+  $("prop-width").addEventListener("change", (e) => applyProp("width", Number(e.target.value)));
   $("prop-redact").addEventListener("change", (e) => {
     const ov = byId(selectedId);
     if (ov && ov.type === "redaction") {
