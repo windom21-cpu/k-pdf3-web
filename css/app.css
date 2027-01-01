@@ -483,3 +483,20 @@ body.tool-stamp .ov { pointer-events: none; }
   background: #fff; border: 1.5px solid var(--accent); border-radius: 2px;
   cursor: nwse-resize;
 }
+
+/* 日付印の登録 */
+#date-dialog { width: min(92vw, 460px); font-size: 14px; }
+#date-formats { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+#date-formats label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.date-opts { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 12px; color: var(--sub); }
+.date-opts input, .date-opts select, .date-name input { height: 32px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text); font: inherit; padding: 0 6px; }
+.date-opts input { width: 64px; }
+.date-name { display: flex; align-items: center; gap: 8px; color: var(--sub); }
+.date-name input { flex: 1 1 auto; min-width: 0; }
+#date-preview-box { display: flex; align-items: center; justify-content: center; height: 96px; margin-top: 14px; background: #f4f5f7; border-radius: 8px; }
+#date-preview { display: block; }
+
+/* 何も選んでいないとき: 帯は残して中身だけ隠す (帯の出入りでページが動かないように) */
+#propbar { min-height: 39px; }
+#propbar[data-kind="idle"] label, #propbar[data-kind="idle"] #btn-delete { display: none; }
+#propbar[data-kind="idle"] .hint-idle { display: block; margin-left: 0; }

@@ -81,6 +81,7 @@
     </select>
   </label>
   <button id="btn-delete" class="tb-btn tb-text" disabled>削除</button>
+  <span class="propbar-hint hint-idle">「文字」「スタンプ」で書き込み / 書き込んだものはクリックで選択</span>
   <span class="propbar-hint hint-text">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
   <span class="propbar-hint hint-placing">ページをクリックして押す(続けて押せます)/ Esc で終了</span>
   <span class="propbar-hint hint-stamp">ドラッグで移動 / 右下の角をドラッグで大きさ変更</span>
@@ -161,8 +162,10 @@
       <input id="stamp-custom" type="text" placeholder="好きな文字(例: 秘)" autocomplete="off">
       <button type="submit" class="tb-btn tb-text">作る</button>
     </form>
+    <label><input id="stamp-custom-keep" type="checkbox"> 一覧に残す</label>
   </div>
   <div class="stamp-row">
+    <button id="stamp-date-btn" type="button" class="tb-btn tb-text">日付印を作る…</button>
     <button id="stamp-image-btn" type="button" class="tb-btn tb-text">画像を登録…</button>
     <label><input id="stamp-transparent" type="checkbox" checked> 白地を透明にする(印影のスキャン向け)</label>
     <input id="stamp-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" hidden>
@@ -181,6 +184,29 @@
     <div class="dialog-buttons">
       <button type="button" id="password-cancel">キャンセル</button>
       <button type="submit" class="primary">開く</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="date-dialog">
+  <form id="date-form">
+    <h2>日付印を作る</h2>
+    <p>押した日の日付が入ります。作った日付印はスタンプの一覧に残ります。</p>
+    <div id="date-formats"></div>
+    <div class="date-opts">
+      <label>文字の大きさ <input id="date-size" type="number" value="14" min="6" max="72" step="0.5"></label>
+      <label>色
+        <select id="date-color"><option value="red">朱</option><option value="black">黒</option><option value="blue">青</option></select>
+      </label>
+      <label>枠
+        <select id="date-frame"><option value="rect">四角</option><option value="circle">丸</option><option value="none">なし</option></select>
+      </label>
+    </div>
+    <label class="date-name">一覧での名前 <input id="date-label" type="text" placeholder="日付印" autocomplete="off"></label>
+    <div id="date-preview-box"><canvas id="date-preview"></canvas></div>
+    <div class="dialog-buttons">
+      <button type="button" id="date-cancel">キャンセル</button>
+      <button type="submit" class="primary">登録して押す</button>
     </div>
   </form>
 </dialog>

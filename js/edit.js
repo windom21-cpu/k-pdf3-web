@@ -38,11 +38,66 @@ const STAMP_TEMPLATES = [
   { id: "in", label: "印", frame: "circle", fontSize: 14, w: 60, h: 60, text: () => "印" },
 ];
 
+// 登録できる日付印の形式 (アプリ版と同じ 5 形式)。1 桁の数字は「-8」のようにハイフンで桁を埋める。
+// spaced は紙の「　年　月　日」欄に数字だけを等間隔で置く形式 (幅を変えて字間を合わせる)。
+const DATE_FORMATS = [
+  { id: "date-numeric-dash", note: "" },
+  { id: "date-numeric-fw", note: "(ピリオド全角)" },
+  { id: "date-kanji-dash", note: "" },
+  { id: "date-numeric-spaced", note: "(数字だけ。紙の年月日欄に合わせる)", spacing: 3 },
+  { id: "date-numeric-spaced-2", note: "(年月だけ。日は手書き)", spacing: 2 },
+];
+
 function dateText(kind) {
   const d = new Date();
   const reiwa = d.getFullYear() - 2018; // 令和元年 = 2019 年
-  if (kind === "kanji") return `令和${reiwa}年${d.getMonth() + 1}月${d.getDate()}日`;
-  return `${reiwa}.${d.getMonth() + 1}.${d.getDate()}`;
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  const dp = (n) => (n < 10 ? `-${n}` : String(n));
+  switch (kind) {
+    case "kanji":
+      return `令和${reiwa}年${m}月${day}日`;
+    case "numeric":
+      return `${reiwa}.${m}.${day}`;
+    case "date-numeric-fw":
+      return `${dp(reiwa)}\uFF0E${dp(m)}\uFF0E${dp(day)}`; // 全角ピリオド
+    case "date-kanji-dash":
+      return `令和${dp(reiwa)}年${dp(m)}月${dp(day)}日`;
+    case "date-numeric-spaced":
+      return `${dp(reiwa)} ${dp(m)} ${dp(day)}`;
+    case "date-numeric-spaced-2":
+      return `${dp(reiwa)} ${dp(m)}`;
+    default:
+      return `${dp(reiwa)}.${dp(m)}.${dp(day)}`;
+  }
+}
+
+// 自分で登録したスタンプ (日付印・文字)。小さいので localStorage に置く。
+function loadPresets() {
+  try {
+    const list = JSON.parse(localStorage.getItem("kpdf3web.stampPresets") || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+function savePresets(list) {
+  try {
+    localStorage.setItem("kpdf3web.stampPresets", JSON.stringify(list));
+  } catch {
+    api.toast("スタンプを登録できませんでした(端末内に保管できません)。");
+  }
+}
+
+function presetSpec(p) {
+  const text = p.kind === "date" ? dateText(p.format) : p.text;
+  const spacing = p.kind === "date" ? DATE_FORMATS.find((f) => f.id === p.format)?.spacing : undefined;
+  const size = spacing
+    ? { w: p.fontSize * (spacing === 3 ? 7 : 4.6), h: p.fontSize * 2.2 }
+    : stampTextSize(text, p.fontSize);
+  const props = { kind: "text-frame", text, fontSize: p.fontSize, color: p.color, frame: p.frame };
+  if (spacing) props.spacing = spacing;
+  return { ...size, props };
 }
 
 let api = null;
@@ -120,7 +175,14 @@ function drawTextStamp(ctx, ov) {
   // 文字の実際の高さの中央を枠の中央に合わせる
   const asc = m.actualBoundingBoxAscent ?? p.fontSize * 0.8;
   const desc = m.actualBoundingBoxDescent ?? 0;
-  ctx.fillText(p.text, ov.w / 2, ov.h / 2 + (asc - desc) / 2);
+  const y = ov.h / 2 + (asc - desc) / 2;
+  if (p.spacing) {
+    // 数字を枠の幅に等間隔で置く (幅を変えると字間が変わる)
+    const tokens = p.text.split(" ");
+    tokens.forEach((t, i) => ctx.fillText(t, (ov.w * (i + 0.5)) / tokens.length, y));
+  } else {
+    ctx.fillText(p.text, ov.w / 2, y);
+  }
   ctx.textAlign = "left";
 }
 
@@ -552,6 +614,22 @@ async function openStampPop() {
     const spec = textStampSpec(t, t.text());
     list.appendChild(thumbButton(t.label, spec, () => armStamp(textStampSpec(t, t.text()))));
   }
+  for (const p of loadPresets()) {
+    const wrap = document.createElement("span");
+    wrap.className = "stamp-wrap";
+    wrap.appendChild(thumbButton(p.label, presetSpec(p), () => armStamp(presetSpec(p))));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "stamp-del";
+    del.title = "一覧から外す";
+    del.textContent = "×";
+    del.addEventListener("click", () => {
+      savePresets(loadPresets().filter((q) => q.id !== p.id));
+      openStampPop();
+    });
+    wrap.appendChild(del);
+    list.appendChild(wrap);
+  }
   for (const a of assets.values()) {
     if (a.hidden || !a.bitmap) continue;
     const wrap = document.createElement("span");
@@ -597,8 +675,9 @@ function updateBars() {
   const ov = byId(selectedId);
   const kind = ov ? (ov.type === "text" ? "text" : ov.props.kind === "image" ? "image" : "stamp") : tool === "text" ? "text" : tool === "stamp" ? "placing" : "";
   const bar = $("propbar");
-  bar.hidden = !api.state.doc || !kind;
-  bar.dataset.kind = kind;
+  // 出したり消したりするとページが上下に動くので、PDF を開いている間は常に出しておく
+  bar.hidden = !api.state.doc;
+  bar.dataset.kind = kind || "idle";
   const src = ov ? ov.props : defaults;
   if (kind === "text") {
     $("prop-font").value = src.fontId;
@@ -700,6 +779,19 @@ function onPointerMove(e) {
   const ov = drag.ov;
   const z = api.pageZoom(ov.page);
   const el = document.querySelector(`.ov[data-id="${ov.id}"]`);
+  if (drag.mode === "resize" && ov.props.spacing) {
+    // 字間を合わせる日付印は、幅だけを変える
+    const w = Math.min(Math.max(ov.props.fontSize * 2, drag.w0 + dx / z), api.pageW(ov.page) - ov.x);
+    drag.k = w / drag.w0;
+    drag.widthOnly = true;
+    if (el) {
+      el.style.width = w * z + "px";
+      const canvas = el.firstElementChild;
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      renderToCanvas(canvas, { ...ov, w }, z * dpr);
+    }
+    return;
+  }
   if (drag.mode === "resize") {
     // 縦横比を保ったまま拡大縮小。ページからはみ出さない範囲に収める。
     let k = Math.max((drag.w0 + dx / z) / drag.w0, (drag.h0 + dy / z) / drag.h0);
@@ -729,6 +821,7 @@ function onPointerUp(e) {
     if (!d.k || Math.abs(d.k - 1) < 0.001) return refreshAll();
     mutate(() => {
       d.ov.w = d.w0 * d.k;
+      if (d.widthOnly) return;
       d.ov.h = d.h0 * d.k;
       if (d.ov.props.kind === "text-frame") d.ov.props.fontSize *= d.k;
     });
@@ -928,7 +1021,60 @@ export function init(a) {
     e.preventDefault();
     const text = $("stamp-custom").value.trim();
     if (!text) return;
+    if ($("stamp-custom-keep").checked) {
+      const preset = { id: crypto.randomUUID(), kind: "text", label: text, text, fontSize: 20, color: stampDefaults.color, frame: stampDefaults.frame };
+      savePresets([...loadPresets(), preset]);
+    }
     armStamp(textStampSpec({ fontSize: 20, frame: stampDefaults.frame }, text));
+  });
+
+  // 日付印の登録
+  const dateDlg = $("date-dialog");
+  const readDateForm = () => ({
+    kind: "date",
+    format: dateDlg.querySelector('input[name="date-format"]:checked')?.value || "date-numeric-dash",
+    fontSize: Math.min(72, Math.max(6, Number($("date-size").value) || 14)),
+    color: $("date-color").value,
+    frame: $("date-frame").value,
+  });
+  const drawDatePreview = () => {
+    const spec = presetSpec(readDateForm());
+    const canvas = $("date-preview");
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const k = Math.min(2, 300 / spec.w, 70 / spec.h);
+    renderToCanvas(canvas, { type: "stamp", w: spec.w, h: spec.h, props: spec.props }, k * dpr);
+    canvas.style.width = spec.w * k + "px";
+    canvas.style.height = spec.h * k + "px";
+  };
+  $("stamp-date-btn").addEventListener("click", () => {
+    closeStampPop();
+    const box = $("date-formats");
+    box.textContent = "";
+    DATE_FORMATS.forEach((f, i) => {
+      const label = document.createElement("label");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "date-format";
+      radio.value = f.id;
+      radio.checked = i === 0;
+      label.append(radio, ` ${dateText(f.id)} ${f.note}`);
+      box.appendChild(label);
+    });
+    $("date-label").value = "";
+    dateDlg.showModal();
+    drawDatePreview();
+  });
+  dateDlg.addEventListener("input", drawDatePreview);
+  dateDlg.addEventListener("change", drawDatePreview);
+  $("date-cancel").addEventListener("click", () => dateDlg.close());
+  $("date-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const p = readDateForm();
+    p.id = crypto.randomUUID();
+    p.label = $("date-label").value.trim() || "日付印";
+    savePresets([...loadPresets(), p]);
+    dateDlg.close();
+    armStamp(presetSpec(p));
   });
   $("stamp-image-btn").addEventListener("click", () => {
     $("stamp-image-input").value = "";
@@ -962,6 +1108,7 @@ export function init(a) {
       save();
       return;
     }
+    if ($("date-dialog").open) return;
     if (key === "escape" && !$("stamp-pop").hidden) return closeStampPop();
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
