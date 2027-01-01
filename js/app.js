@@ -37,6 +37,8 @@ const state = {
   outlineRows: [],
   search: null, // { id, query, hits: Map, list: [], cur, done, rows: Map }
   tab: "thumbs",
+  sel: new Set(), // サムネイルで選んでいるページ (元ページ番号)。ページ操作の対象
+  selAnchor: null,
 };
 
 // ---------------------------------------------------------------- worker
@@ -220,6 +222,8 @@ function closeDoc() {
   state.current = 0;
   state.search = null;
   state.outlineRows = [];
+  state.sel = new Set();
+  state.selAnchor = null;
   const th = state.thumbs;
   th.els.clear();
   th.cache.clear();
@@ -248,6 +252,13 @@ function initDoc(file, info, opts) {
     file,
     posKey: hashKey(`${file.name}|${file.size}|${file.lastModified || 0}`),
     gen: info.gen,
+    // ページ操作 (回転・削除・並べ替え) のための対応表。
+    //   order[i] = { id, rot } : 画面の i 番目に出すのは元の PDF の id ページ目、rot は追加の回転 (0/90/180/270)
+    //   srcSizes は元の PDF の寸法、sizes は画面に出す順・回転後の寸法。
+    srcCount: n,
+    srcSizes: sizes.slice(),
+    order: Array.from({ length: n }, (_, i) => ({ id: i, rot: 0 })),
+    idToDisp: new Map(Array.from({ length: n }, (_, i) => [i, i])),
     pageCount: n,
     sizes,
     tops: new Float64Array(n + 1),
@@ -451,17 +462,68 @@ function onSizes(m) {
     const w = m.sizes[k * 2];
     const h = m.sizes[k * 2 + 1];
     if (!(w > 0 && h > 0)) continue;
-    if (Math.abs(d.sizes[i * 2] - w) > 0.01 || Math.abs(d.sizes[i * 2 + 1] - h) > 0.01) {
-      d.sizes[i * 2] = w;
-      d.sizes[i * 2 + 1] = h;
+    if (Math.abs(d.srcSizes[i * 2] - w) > 0.01 || Math.abs(d.srcSizes[i * 2 + 1] - h) > 0.01) {
+      d.srcSizes[i * 2] = w;
+      d.srcSizes[i * 2 + 1] = h;
       changed = true;
     }
   }
   if (!changed) return;
   const a = captureAnchor(0, 0);
+  rebuildSizes();
   layout();
   restoreAnchor(a);
   updateVisible();
+}
+
+// ---------------------------------------------------------------- ページの並び (回転・削除・並べ替え)
+
+function rebuildSizes() {
+  const d = state.doc;
+  d.order.forEach((e, i) => {
+    const w = d.srcSizes[e.id * 2];
+    const h = d.srcSizes[e.id * 2 + 1];
+    const swap = e.rot === 90 || e.rot === 270;
+    d.sizes[i * 2] = swap ? h : w;
+    d.sizes[i * 2 + 1] = swap ? w : h;
+  });
+}
+
+const pageId = (i) => state.doc.order[i].id;
+const displayOf = (id) => state.doc.idToDisp.get(id) ?? -1;
+const getOrder = () => state.doc.order.map((e) => ({ id: e.id, rot: e.rot }));
+const pageKey = (i) => `${state.doc.order[i].id}:${state.doc.order[i].rot}`;
+
+/** 元ページの座標で表した矩形 [x, y, w, h] を、rot だけ回した後の座標に直す。 */
+function rotateRect(r, rot, W, H) {
+  if (rot === 90) return [H - r[1] - r[3], r[0], r[3], r[2]];
+  if (rot === 180) return [W - r[0] - r[2], H - r[1] - r[3], r[2], r[3]];
+  if (rot === 270) return [r[1], W - r[0] - r[2], r[3], r[2]];
+  return r;
+}
+
+/** ページの並びを入れ替える。表示・サムネイル・しおり・検索をすべて作り直す。 */
+function setOrder(order) {
+  const d = state.doc;
+  if (!d) return;
+  const keepId = d.order[clamp(state.current, 0, d.order.length - 1)]?.id;
+  const oldIndex = clamp(state.current, 0, d.order.length - 1);
+  for (const [i, p] of state.pages) removePage(i, p);
+  d.order = order.map((e) => ({ id: e.id, rot: e.rot }));
+  d.pageCount = d.order.length;
+  d.idToDisp = new Map(d.order.map((e, i) => [e.id, i]));
+  for (const id of [...state.sel]) if (!d.idToDisp.has(id)) state.sel.delete(id);
+  rebuildSizes();
+  $("page-total").textContent = `/ ${d.pageCount}`;
+  state.current = clamp(displayOf(keepId) >= 0 ? displayOf(keepId) : oldIndex, 0, d.pageCount - 1);
+  layout();
+  const target = state.current;
+  state.current = -1;
+  viewer.scrollTop = target === 0 ? 0 : d.tops[target] - PAD / 2;
+  updateVisible();
+  layoutThumbs();
+  refreshOutlineNumbers();
+  if (state.search) startSearch(state.search.query);
 }
 
 // ---------------------------------------------------------------- ページ表示
@@ -475,7 +537,7 @@ function createPage(i) {
   const hitsEl = document.createElement("div");
   hitsEl.className = "hits";
   el.append(no, hitsEl);
-  const p = { el, canvas: null, hitsEl, scale: 0, failed: 0 };
+  const p = { el, canvas: null, hitsEl, scale: 0, failed: 0, key: pageKey(i) };
   state.pages.set(i, p);
   placePage(i, p);
   renderHits(i, p);
@@ -565,13 +627,13 @@ function pickTask() {
   if (th.cellH && thumbScroll.clientWidth > 0) {
     const center = (thumbScroll.scrollTop + thumbScroll.clientHeight / 2) / th.cellH;
     for (const i of th.els.keys()) {
-      if (th.cache.has(i) || th.failed.has(i)) continue;
+      if (th.cache.has(pageKey(i)) || th.failed.has(pageKey(i))) continue;
       const dist = Math.abs(i + 0.5 - center);
       if (dist < bestDist) {
         bestDist = dist;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const scale = Math.min(th.boxW / pageW(i), th.boxH / pageH(i)) * dpr;
-        best = { kind: "thumb", page: i, scale };
+        best = { kind: "thumb", page: i, scale, key: pageKey(i) };
       }
     }
   }
@@ -584,7 +646,8 @@ function pump() {
   if (!task) return;
   state.rendering = true;
   const gen = state.doc.gen;
-  call("render", { page: task.page, scale: task.scale })
+  const entry = state.doc.order[task.page];
+  call("render", { page: entry.id, scale: task.scale, rotate: entry.rot })
     .then(
       (r) => {
         if (state.doc && state.doc.gen === gen) applyRender(task, r);
@@ -594,7 +657,7 @@ function pump() {
         if (task.kind === "page") {
           const p = state.pages.get(task.page);
           if (p) p.failed = task.scale;
-        } else state.thumbs.failed.add(task.page);
+        } else state.thumbs.failed.add(task.key);
       },
     )
     .finally(() => {
@@ -610,9 +673,10 @@ function paint(canvas, r) {
 }
 
 function applyRender(task, r) {
+  // 描いている間にページの並びが変わっていたら、その結果は使わない
   if (task.kind === "page") {
     const p = state.pages.get(task.page);
-    if (!p) return;
+    if (!p || p.key !== pageKey(task.page)) return;
     if (!p.canvas) {
       p.canvas = document.createElement("canvas");
       p.el.insertBefore(p.canvas, p.hitsEl);
@@ -625,16 +689,16 @@ function applyRender(task, r) {
   const th = state.thumbs;
   const canvas = document.createElement("canvas");
   paint(canvas, r);
-  th.cache.set(task.page, canvas);
+  th.cache.set(task.key, canvas);
   if (th.cache.size > THUMB_CACHE_MAX) {
+    const shown = new Set([...th.els.keys()].map(pageKey));
     for (const k of th.cache.keys()) {
-      if (th.els.has(k)) continue;
+      if (shown.has(k)) continue;
       th.cache.delete(k);
       if (th.cache.size <= THUMB_CACHE_MAX) break;
     }
   }
-  const el = th.els.get(task.page);
-  if (el) fillThumb(task.page, el);
+  for (const [i, el] of th.els) if (pageKey(i) === task.key) fillThumb(i, el);
 }
 
 // ---------------------------------------------------------------- サムネイル
@@ -668,7 +732,7 @@ function fillThumb(i, el) {
   const th = state.thumbs;
   const box = el.firstChild;
   box.textContent = "";
-  const canvas = th.cache.get(i);
+  const canvas = th.cache.get(pageKey(i));
   if (canvas) {
     const [w, h] = fitBox(canvas.width, canvas.height, th.boxW, th.boxH);
     canvas.style.width = w + "px";
@@ -700,7 +764,8 @@ function updateThumbs() {
   for (let i = first; i <= last; i++) {
     if (th.els.has(i)) continue;
     const el = document.createElement("div");
-    el.className = "thumb" + (i === state.current ? " current" : "");
+    el.className = "thumb" + (i === state.current ? " current" : "") + (state.sel.has(pageId(i)) ? " selected" : "");
+    if (edit.canEdit) el.draggable = true;
     el.style.top = i * th.cellH + "px";
     el.style.height = th.cellH + "px";
     el.dataset.page = String(i);
@@ -721,7 +786,10 @@ function updateThumbs() {
 
 function updateThumbCurrent(reveal) {
   const th = state.thumbs;
-  for (const [i, el] of th.els) el.classList.toggle("current", i === state.current);
+  for (const [i, el] of th.els) {
+    el.classList.toggle("current", i === state.current);
+    el.classList.toggle("selected", state.sel.has(pageId(i)));
+  }
   if (!reveal || !th.cellH || thumbScroll.clientWidth === 0) return;
   const y = state.current * th.cellH;
   const top = thumbScroll.scrollTop;
@@ -747,7 +815,27 @@ thumbScroll.addEventListener(
 thumbContent.addEventListener("click", (e) => {
   const el = e.target.closest(".thumb");
   if (!el) return;
-  goToPage(Number(el.dataset.page));
+  const i = Number(el.dataset.page);
+  if (edit.canEdit) {
+    // ページ操作の対象を選ぶ: クリックで 1 枚、Ctrl(⌘)+クリックで追加、Shift+クリックで範囲
+    const id = pageId(i);
+    if (e.shiftKey && state.selAnchor != null && displayOf(state.selAnchor) >= 0) {
+      const a = displayOf(state.selAnchor);
+      state.sel = new Set();
+      for (let k = Math.min(a, i); k <= Math.max(a, i); k++) state.sel.add(pageId(k));
+    } else if (e.ctrlKey || e.metaKey) {
+      if (state.sel.has(id)) state.sel.delete(id);
+      else state.sel.add(id);
+      state.selAnchor = id;
+    } else {
+      state.sel = new Set([id]);
+      state.selAnchor = id;
+    }
+    updateThumbCurrent(false);
+    edit.selectionChanged();
+    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+  }
+  goToPage(i);
   closePanelIfOverlay();
 });
 
@@ -786,10 +874,12 @@ function buildOutline(items, error) {
       parent.appendChild(row);
       if (it.page >= 0) {
         btn.addEventListener("click", () => {
-          goToPage(it.page);
+          const i = displayOf(it.page);
+          if (i < 0) return toast("このしおりのページは削除されています。");
+          goToPage(i);
           closePanelIfOverlay();
         });
-        state.outlineRows.push({ row, page: it.page });
+        state.outlineRows.push({ row, page: it.page, pg });
       }
       if (it.down.length) {
         const kids = document.createElement("div");
@@ -809,11 +899,28 @@ function buildOutline(items, error) {
   updateOutlineCurrent();
 }
 
+/** ページの並びが変わったとき、しおりのページ番号を付け直す (削除されたページは薄く表示)。 */
+function refreshOutlineNumbers() {
+  for (const r of state.outlineRows) {
+    const i = displayOf(r.page);
+    r.pg.textContent = i >= 0 ? String(i + 1) : "削除";
+    r.row.classList.toggle("gone", i < 0);
+  }
+  outlineCurrentRow?.classList.remove("current");
+  outlineCurrentRow = null;
+  updateOutlineCurrent();
+}
+
 let outlineCurrentRow = null;
 function updateOutlineCurrent() {
   let best = null;
+  let bestAt = -1;
   for (const r of state.outlineRows) {
-    if (r.page <= state.current && (!best || r.page > best.page)) best = r;
+    const at = displayOf(r.page);
+    if (at >= 0 && at <= state.current && at > bestAt) {
+      best = r;
+      bestAt = at;
+    }
   }
   const row = best ? best.row : null;
   if (row === outlineCurrentRow) return;
@@ -856,10 +963,20 @@ function onSearchResults(m) {
   const s = state.search;
   if (!s || m.id !== s.id) return;
   const results = $("search-results");
-  for (const r of m.results) {
+  for (const found of m.results) {
+    // worker は元の PDF のページ番号・回転前の座標で返すので、いまの並びと回転に直す
+    const at = displayOf(found.page);
+    if (at < 0) continue; // 削除したページ
+    const e = state.doc.order[at];
+    const W = state.doc.srcSizes[e.id * 2];
+    const H = state.doc.srcSizes[e.id * 2 + 1];
+    const r = { page: at, hits: found.hits.map((g) => g.map((rc) => rotateRect(rc, e.rot, W, H))) };
     s.hits.set(r.page, r.hits);
-    const firstIndex = s.list.length;
+    // 並べ替えた文書では届く順と画面の順が違うので、画面の順に保つ
+    const curHit = s.cur >= 0 ? s.list[s.cur] : null;
     r.hits.forEach((_, k) => s.list.push({ page: r.page, k }));
+    s.list.sort((x, y) => x.page - y.page || x.k - y.k);
+    if (curHit) s.cur = s.list.indexOf(curHit);
     const row = document.createElement("button");
     row.type = "button";
     row.className = "sr-row";
@@ -869,11 +986,13 @@ function onSearchResults(m) {
     b.className = "sr-count";
     b.textContent = `${r.hits.length} 件`;
     row.append(a, b);
+    row.dataset.page = String(r.page);
     row.addEventListener("click", () => {
-      gotoHit(firstIndex);
+      gotoHit(s.list.findIndex((h) => h.page === r.page));
       closePanelIfOverlay();
     });
-    results.appendChild(row);
+    const after = [...results.children].find((el) => Number(el.dataset.page) > r.page);
+    results.insertBefore(row, after || null);
     s.rows.set(r.page, row);
     const p = state.pages.get(r.page);
     if (p) renderHits(r.page, p);
@@ -1228,7 +1347,7 @@ if ("launchQueue" in window) {
 
 // ---------------------------------------------------------------- 起動
 
-edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile });
+edit.init({ state, pageZoom, pageW, pageH, call, toast, setBusy, openFile, pageId, displayOf, getOrder, setOrder, goToPage, updateThumbCurrent });
 setTab(localStorage.getItem("kpdf3web.tab") === "outline" ? "outline" : "thumbs");
 setPanelOpen(!narrowQuery.matches && localStorage.getItem("kpdf3web.panel") !== "0");
 

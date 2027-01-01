@@ -179,8 +179,11 @@ function measure(ov) {
   let maxW = 0;
   const lines = p.text.split("\n");
   for (const line of lines) maxW = Math.max(maxW, measureCtx.measureText(line).width);
-  ov.w = (maxW / 100) * p.fontSize + PAD * 2;
-  ov.h = lines.length * LINE_H * p.fontSize + PAD * 2;
+  const w = (maxW / 100) * p.fontSize + PAD * 2;
+  const h = lines.length * LINE_H * p.fontSize + PAD * 2;
+  const swap = ov.rot === 90 || ov.rot === 270;
+  ov.w = swap ? h : w;
+  ov.h = swap ? w : h;
 }
 
 /** 文字スタンプの大きさ (幅は文字数に合わせる)。 */
@@ -231,8 +234,26 @@ function drawTextStamp(ctx, ov) {
   }
 }
 
-/** ctx は pt 単位、原点は overlay の左上。 */
+/**
+ * ctx は pt 単位、原点は overlay の左上。
+ * ov.rot は「書き込んだ後にページを回した角度」。書き込みは紙に書いたものとして
+ * ページと一緒に回るので、中身を回して描く (枠 w, h は回転後の大きさ)。
+ */
 function drawOverlay(ctx, ov) {
+  if (!ov.rot) return drawUpright(ctx, ov);
+  const swap = ov.rot === 90 || ov.rot === 270;
+  const w0 = swap ? ov.h : ov.w;
+  const h0 = swap ? ov.w : ov.h;
+  ctx.save();
+  if (ov.rot === 90) ctx.translate(h0, 0);
+  else if (ov.rot === 180) ctx.translate(w0, h0);
+  else ctx.translate(0, w0);
+  ctx.rotate((ov.rot * Math.PI) / 180);
+  drawUpright(ctx, { ...ov, w: w0, h: h0, rot: 0 });
+  ctx.restore();
+}
+
+function drawUpright(ctx, ov) {
   if (ov.type === "text") return drawText(ctx, ov);
   if (ov.type === "stamp" && ov.props.kind === "text-frame") return drawTextStamp(ctx, ov);
   if (ov.type === "redaction") {
@@ -293,10 +314,11 @@ function persistSoon() {
   clearTimeout(persistTimer);
   const key = docKey;
   const data = JSON.stringify(overlays);
+  const order = orderChanged() ? api.getOrder() : null;
   persistTimer = setTimeout(async () => {
     try {
-      if (data === "[]") await idb("work", "readwrite", (s) => s.delete(key));
-      else await idb("work", "readwrite", (s) => s.put({ overlays: JSON.parse(data), updated: Date.now() }, key));
+      if (data === "[]" && !order) await idb("work", "readwrite", (s) => s.delete(key));
+      else await idb("work", "readwrite", (s) => s.put({ overlays: JSON.parse(data), order, updated: Date.now() }, key));
     } catch {
       if (!persistFailed) {
         persistFailed = true;
@@ -378,8 +400,16 @@ async function hideAsset(id) {
 
 // ---------------------------------------------------------------- 変更と取り消し
 
+// 取り消し用の控え。書き込みとページの並びをまとめて持つ。
+const snapshot = (ovs = overlays) => JSON.stringify({ overlays: ovs, order: api.getOrder() });
+function restore(text) {
+  const snap = JSON.parse(text);
+  overlays = snap.overlays;
+  if (JSON.stringify(snap.order) !== JSON.stringify(api.getOrder())) api.setOrder(snap.order);
+}
+
 function mutate(fn) {
-  undoStack.push(JSON.stringify(overlays));
+  undoStack.push(snapshot());
   if (undoStack.length > 200) undoStack.shift();
   redoStack = [];
   fn();
@@ -394,21 +424,25 @@ function afterChange() {
 
 function undo() {
   if (editing || !undoStack.length) return;
-  redoStack.push(JSON.stringify(overlays));
-  overlays = JSON.parse(undoStack.pop());
+  redoStack.push(snapshot());
+  restore(undoStack.pop());
   if (!overlays.some((o) => o.id === selectedId)) selectedId = null;
   afterChange();
 }
 
 function redo() {
   if (editing || !redoStack.length) return;
-  undoStack.push(JSON.stringify(overlays));
-  overlays = JSON.parse(redoStack.pop());
+  undoStack.push(snapshot());
+  restore(redoStack.pop());
   if (!overlays.some((o) => o.id === selectedId)) selectedId = null;
   afterChange();
 }
 
 const byId = (id) => overlays.find((o) => o.id === id) || null;
+
+// ov.page は「元の PDF のページ番号」。並べ替えや削除をしても書き込みが付いていくようにするため。
+// 画面での位置 (何番目に出ているか) は disp() で引く。削除したページなら -1。
+const disp = (ov) => api.displayOf(ov.page);
 
 // ---------------------------------------------------------------- 画面への表示
 
@@ -422,9 +456,10 @@ function buildLayer(i, p) {
   const layer = p.ovLayer;
   for (const el of [...layer.children]) if (!el.classList.contains("ov-edit")) el.remove();
   const z = api.pageZoom(i);
+  const pid = api.pageId(i);
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   for (const ov of overlays) {
-    if (ov.page !== i) continue;
+    if (ov.page !== pid) continue;
     const selected = ov.id === selectedId;
     const el = document.createElement("div");
     el.className = "ov" + (selected ? " selected" : "") + (ov.type === "redaction" ? ` redact ${ov.props.color}` : "");
@@ -445,7 +480,7 @@ function buildLayer(i, p) {
     }
     layer.appendChild(el);
   }
-  if (editing && editing.ov.page === i) placeTextarea();
+  if (editing && editing.ov.page === pid) placeTextarea();
 }
 
 function refreshAll() {
@@ -464,7 +499,7 @@ export function pagePlaced(i, p) {
 
 function placeTextarea() {
   const { ov, textarea } = editing;
-  const z = api.pageZoom(ov.page);
+  const z = api.pageZoom(disp(ov));
   const p = ov.props;
   const s = textarea.style;
   s.left = ov.x * z + "px";
@@ -480,7 +515,11 @@ function placeTextarea() {
 function startEditing(ov, isNew) {
   commitEditing();
   if (!ov || ov.type !== "text") return;
-  const p = api.state.pages.get(ov.page);
+  if (ov.rot) {
+    api.toast("ページを回転する前に入れた文字は修正できません。削除して入れ直してください。");
+    return;
+  }
+  const p = api.state.pages.get(disp(ov));
   if (!p) return;
   selectedId = ov.id;
   const textarea = document.createElement("textarea");
@@ -489,7 +528,7 @@ function startEditing(ov, isNew) {
   textarea.wrap = "off";
   textarea.value = ov.props.text;
   editing = { ov, textarea, before: JSON.stringify(overlays), isNew };
-  buildLayer(ov.page, p);
+  buildLayer(disp(ov), p);
   p.ovLayer.appendChild(textarea);
   placeTextarea();
   textarea.addEventListener("input", () => {
@@ -534,7 +573,7 @@ export function commitEditing() {
   // 新規作成は「作る前」の状態を、修正は「修正前」の状態を取り消し先にする
   const base = isNew ? JSON.stringify(JSON.parse(before).filter((o) => o.id !== ov.id)) : before;
   if (after !== base) {
-    undoStack.push(base);
+    undoStack.push(snapshot(JSON.parse(base)));
     redoStack = [];
   }
   afterChange();
@@ -542,7 +581,7 @@ export function commitEditing() {
 
 function createTextAt(page, x, y) {
   const props = { text: "", fontSize: defaults.fontSize, fontId: defaults.fontId, color: defaults.color };
-  const ov = { id: crypto.randomUUID(), page, type: "text", x: 0, y: 0, w: 0, h: 0, props };
+  const ov = { id: crypto.randomUUID(), page: api.pageId(page), type: "text", x: 0, y: 0, w: 0, h: 0, props };
   measure(ov);
   ov.x = Math.max(0, x - PAD);
   ov.y = Math.max(0, y - ov.h / 2); // クリックした高さが 1 行目の中央になるように
@@ -576,7 +615,7 @@ function placeStampAt(page, x, y) {
   const s = stampSpec;
   const ov = {
     id: crypto.randomUUID(),
-    page,
+    page: api.pageId(page),
     type: "stamp",
     x: Math.min(Math.max(0, x - s.w / 2), Math.max(0, api.pageW(page) - s.w)),
     y: Math.min(Math.max(0, y - s.h / 2), Math.max(0, api.pageH(page) - s.h)),
@@ -760,7 +799,8 @@ function updateBars() {
   $("btn-delete").disabled = !ov;
   $("btn-undo").disabled = !undoStack.length;
   $("btn-redo").disabled = !redoStack.length;
-  $("btn-save").classList.toggle("attention", overlays.length > 0);
+  $("btn-save").classList.toggle("attention", overlays.length > 0 || orderChanged());
+  updatePageOps();
 }
 
 function applyProp(key, value) {
@@ -881,12 +921,12 @@ function onPointerMove(e) {
     return;
   }
   const ov = drag.ov;
-  const z = api.pageZoom(ov.page);
+  const z = api.pageZoom(disp(ov));
   const el = document.querySelector(`.ov[data-id="${ov.id}"]`);
   if (drag.mode === "resize" && ov.type === "redaction") {
     // 墨消しは縦横を自由に変える
-    const w = Math.min(Math.max(2, drag.w0 + dx / z), api.pageW(ov.page) - ov.x);
-    const h = Math.min(Math.max(2, drag.h0 + dy / z), api.pageH(ov.page) - ov.y);
+    const w = Math.min(Math.max(2, drag.w0 + dx / z), api.pageW(disp(ov)) - ov.x);
+    const h = Math.min(Math.max(2, drag.h0 + dy / z), api.pageH(disp(ov)) - ov.y);
     drag.free = { w, h };
     if (el) {
       el.style.width = w * z + "px";
@@ -894,9 +934,9 @@ function onPointerMove(e) {
     }
     return;
   }
-  if (drag.mode === "resize" && ov.props.spacing) {
+  if (drag.mode === "resize" && ov.props.spacing && !ov.rot) {
     // 字間を合わせる日付印は、幅だけを変える
-    const w = Math.min(Math.max(ov.props.fontSize * 2, drag.w0 + dx / z), api.pageW(ov.page) - ov.x);
+    const w = Math.min(Math.max(ov.props.fontSize * 2, drag.w0 + dx / z), api.pageW(disp(ov)) - ov.x);
     drag.k = w / drag.w0;
     drag.widthOnly = true;
     if (el) {
@@ -911,7 +951,7 @@ function onPointerMove(e) {
     // 縦横比を保ったまま拡大縮小。ページからはみ出さない範囲に収める。
     let k = Math.max((drag.w0 + dx / z) / drag.w0, (drag.h0 + dy / z) / drag.h0);
     k = Math.max(k, STAMP_MIN / Math.min(drag.w0, drag.h0));
-    k = Math.min(k, (api.pageW(ov.page) - ov.x) / drag.w0, (api.pageH(ov.page) - ov.y) / drag.h0);
+    k = Math.min(k, (api.pageW(disp(ov)) - ov.x) / drag.w0, (api.pageH(disp(ov)) - ov.y) / drag.h0);
     drag.k = k;
     if (el) {
       el.style.width = drag.w0 * k * z + "px";
@@ -919,8 +959,8 @@ function onPointerMove(e) {
     }
     return;
   }
-  drag.nx = Math.min(Math.max(0, drag.x0 + dx / z), Math.max(0, api.pageW(ov.page) - ov.w));
-  drag.ny = Math.min(Math.max(0, drag.y0 + dy / z), Math.max(0, api.pageH(ov.page) - ov.h));
+  drag.nx = Math.min(Math.max(0, drag.x0 + dx / z), Math.max(0, api.pageW(disp(ov)) - ov.w));
+  drag.ny = Math.min(Math.max(0, drag.y0 + dy / z), Math.max(0, api.pageH(disp(ov)) - ov.h));
   if (el) {
     el.style.left = drag.nx * z + "px";
     el.style.top = drag.ny * z + "px";
@@ -934,7 +974,7 @@ function onPointerUp(e) {
   if (d.mode === "draw") {
     d.box.remove();
     if (!d.moved || !d.r || d.r.w < 2 || d.r.h < 2) return;
-    const ov = { id: crypto.randomUUID(), page: d.page, type: "redaction", ...d.r, props: { color: redactColor } };
+    const ov = { id: crypto.randomUUID(), page: api.pageId(d.page), type: "redaction", ...d.r, props: { color: redactColor } };
     mutate(() => {
       overlays.push(ov);
       selectedId = ov.id;
@@ -983,6 +1023,162 @@ function onPointerUp(e) {
   }
 }
 
+// ---------------------------------------------------------------- ページ操作 (回転・削除・並べ替え)
+
+function orderChanged() {
+  const d = api.state.doc;
+  if (!d) return false;
+  return d.order.length !== d.srcCount || d.order.some((e, i) => e.id !== i || e.rot !== 0);
+}
+
+function validOrder(order, srcCount) {
+  if (!Array.isArray(order) || !order.length) return false;
+  const seen = new Set();
+  for (const e of order) {
+    if (!Number.isInteger(e?.id) || e.id < 0 || e.id >= srcCount || seen.has(e.id)) return false;
+    if (![0, 90, 180, 270].includes(e.rot)) return false;
+    seen.add(e.id);
+  }
+  return true;
+}
+
+/** 操作の対象: サムネイルで選んだページ。選んでいなければ、いま見ているページ。画面の順に並べて返す。 */
+function targetIds() {
+  const d = api.state.doc;
+  const sel = api.state.sel;
+  if (sel.size) return d.order.filter((e) => sel.has(e.id)).map((e) => e.id);
+  return [api.pageId(api.state.current)];
+}
+
+function rotatePages(delta) {
+  if (!api.state.doc) return;
+  commitEditing();
+  const ids = new Set(targetIds());
+  mutate(() => {
+    const order = api.getOrder();
+    for (const e of order) {
+      if (!ids.has(e.id)) continue;
+      const at = api.displayOf(e.id);
+      const W = api.pageW(at);
+      const H = api.pageH(at);
+      e.rot = (e.rot + delta) % 360;
+      // 書き込みは紙に書いたものとして、ページと一緒に回す
+      for (const ov of overlays) {
+        if (ov.page !== e.id) continue;
+        const { x, y, w, h } = ov;
+        if (delta === 90) Object.assign(ov, { x: H - y - h, y: x, w: h, h: w });
+        else if (delta === 180) Object.assign(ov, { x: W - x - w, y: H - y - h });
+        else Object.assign(ov, { x: y, y: W - x - w, w: h, h: w });
+        ov.rot = ((ov.rot || 0) + delta) % 360;
+      }
+    }
+    api.setOrder(order);
+  });
+}
+
+function deletePages() {
+  const d = api.state.doc;
+  if (!d) return;
+  commitEditing();
+  const ids = new Set(targetIds());
+  if (ids.size >= d.order.length) {
+    api.toast("すべてのページを削除することはできません。");
+    return;
+  }
+  mutate(() => {
+    api.state.sel.clear();
+    selectedId = null;
+    api.setOrder(api.getOrder().filter((e) => !ids.has(e.id)));
+  });
+  api.toast(`${ids.size} ページを削除しました(Ctrl+Z で戻せます)。保存するまで元の PDF は変わりません。`);
+}
+
+/** 選んだページを、画面の index 番目の前へまとめて移す。 */
+function movePagesTo(ids, index) {
+  const order = api.getOrder();
+  const set = new Set(ids);
+  const moving = order.filter((e) => set.has(e.id));
+  if (!moving.length) return;
+  const before = order.slice(0, index).filter((e) => !set.has(e.id)).length;
+  const rest = order.filter((e) => !set.has(e.id));
+  rest.splice(before, 0, ...moving);
+  if (rest.every((e, i) => e.id === order[i].id)) return;
+  commitEditing();
+  mutate(() => api.setOrder(rest));
+  api.goToPage(api.displayOf(moving[0].id));
+}
+
+function movePagesBy(step) {
+  const d = api.state.doc;
+  if (!d) return;
+  const ids = targetIds();
+  const first = api.displayOf(ids[0]);
+  const last = api.displayOf(ids[ids.length - 1]);
+  if (step < 0 && first > 0) movePagesTo(ids, first - 1);
+  else if (step > 0 && last < d.order.length - 1) movePagesTo(ids, last + 2);
+}
+
+function updatePageOps() {
+  const d = api.state.doc;
+  if (!d) return;
+  const n = api.state.sel.size;
+  $("page-ops-label").textContent = n > 1 ? `${n} ページを選択中` : "";
+}
+export function selectionChanged() {
+  if (canEdit && api?.state.doc) updatePageOps();
+}
+
+// サムネイルをドラッグして並べ替える
+function initThumbDrag() {
+  const content = $("thumb-content");
+  const scroller = $("thumb-scroll");
+  const line = document.createElement("div");
+  line.id = "thumb-drop-line";
+  line.hidden = true;
+  let dragging = null;
+  const indexAt = (e) => {
+    const th = api.state.thumbs;
+    const y = e.clientY - content.getBoundingClientRect().top;
+    return Math.min(Math.max(0, Math.round(y / th.cellH)), api.state.doc.order.length);
+  };
+  content.addEventListener("dragstart", (e) => {
+    const el = e.target.closest(".thumb");
+    if (!el || !api.state.doc) return;
+    const id = api.pageId(Number(el.dataset.page));
+    if (!api.state.sel.has(id)) {
+      api.state.sel = new Set([id]);
+      api.state.selAnchor = id;
+      api.updateThumbCurrent(false);
+      updatePageOps();
+    }
+    dragging = targetIds();
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", "kpdf3web-pages");
+    content.appendChild(line);
+  });
+  scroller.addEventListener("dragover", (e) => {
+    if (!dragging) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    line.hidden = false;
+    line.style.top = indexAt(e) * api.state.thumbs.cellH + 2 + "px";
+  });
+  scroller.addEventListener("drop", (e) => {
+    if (!dragging) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const ids = dragging;
+    const index = indexAt(e);
+    dragging = null;
+    line.hidden = true;
+    movePagesTo(ids, index);
+  });
+  content.addEventListener("dragend", () => {
+    dragging = null;
+    line.hidden = true;
+  });
+}
+
 // ---------------------------------------------------------------- PDF として保存
 
 const canvasToPng = (canvas) =>
@@ -994,8 +1190,8 @@ async function save() {
   commitEditing();
   const d = api.state.doc;
   if (!d) return;
-  if (!overlays.length) {
-    api.toast("書き込みがないので、保存する変更はありません。");
+  if (!overlays.length && !orderChanged()) {
+    api.toast("書き込みもページの変更もないので、保存する変更はありません。");
     return;
   }
 
@@ -1022,11 +1218,13 @@ async function save() {
     const canvas = document.createElement("canvas");
     let redactCount = 0;
     for (const ov of overlays) {
+      const at = disp(ov);
+      if (at < 0) continue; // 削除したページの書き込み
       let img;
       if (ov.type === "redaction") {
         redactCount++;
         const fill = ov.props.color === "white" ? [1, 1, 1] : [0, 0, 0];
-        items.push({ page: ov.page, x: ov.x, y: ov.y, w: ov.w, h: ov.h, fill, redact: true });
+        items.push({ page: at, x: ov.x, y: ov.y, w: ov.w, h: ov.h, fill, redact: true });
         continue;
       }
       if (ov.type === "stamp" && ov.props.kind === "image") {
@@ -1043,10 +1241,10 @@ async function save() {
         img = images.length;
         images.push(await canvasToPng(canvas));
       }
-      items.push({ page: ov.page, x: ov.x, y: ov.y, w: ov.w, h: ov.h, img });
+      items.push({ page: at, x: ov.x, y: ov.y, w: ov.w, h: ov.h, img });
     }
     canvas.width = canvas.height = 0;
-    const r = await api.call("export", { items, images }, images);
+    const r = await api.call("export", { items, images, pages: api.getOrder() }, images);
     const blob = new Blob([r.bytes], { type: "application/pdf" });
 
     if (handle) {
@@ -1097,11 +1295,16 @@ export async function docOpened() {
     saved = null;
   }
   if (!api.state.doc || api.state.doc.gen !== gen) return;
-  if (saved?.overlays?.length) {
-    overlays = saved.overlays.filter((o) => o.page < d.pageCount);
+  const savedOrder = validOrder(saved?.order, d.srcCount) ? saved.order : null;
+  if (saved?.overlays?.length || savedOrder) {
+    overlays = (saved.overlays || []).filter((o) => o.page < d.srcCount);
     for (const ov of overlays) measure(ov); // 端末の書体に合わせて文字の大きさを取り直す
+    if (savedOrder) api.setOrder(savedOrder);
     refreshAll();
-    api.toast(`前回の書き込み ${overlays.length} 件を復元しました。`);
+    const parts = [];
+    if (overlays.length) parts.push(`書き込み ${overlays.length} 件`);
+    if (savedOrder) parts.push("ページの回転・削除・並べ替え");
+    api.toast(`前回の${parts.join("と")}を復元しました。`);
   }
   updateBars();
 }
@@ -1261,6 +1464,13 @@ export function init(a) {
       api.toast("この画像は登録できませんでした: " + (err?.message || err));
     }
   });
+
+  $("op-rot-left").addEventListener("click", () => rotatePages(270));
+  $("op-rot-right").addEventListener("click", () => rotatePages(90));
+  $("op-delete").addEventListener("click", deletePages);
+  $("op-up").addEventListener("click", () => movePagesBy(-1));
+  $("op-down").addEventListener("click", () => movePagesBy(1));
+  initThumbDrag();
 
   $("btn-undo").addEventListener("click", undo);
   $("btn-redo").addEventListener("click", redo);

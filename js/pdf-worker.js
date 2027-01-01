@@ -156,18 +156,25 @@ function streamPageSizes() {
   setTimeout(step, 0);
 }
 
-function renderPage(index, scale) {
+function renderPage(index, scale, rotate) {
   const page = doc.loadPage(index);
   let pixmap = null;
   let device = null;
   try {
     const b = page.getBounds();
-    const matrix = [scale, 0, 0, scale, 0, 0];
+    // rotate は利用者が付けた追加の回転 (時計回り、0/90/180/270)
+    const matrix = mupdf.Matrix.concat([scale, 0, 0, scale, 0, 0], mupdf.Matrix.rotate(rotate || 0));
+    const xs = [];
+    const ys = [];
+    for (const [x, y] of [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]]) {
+      xs.push(matrix[0] * x + matrix[2] * y + matrix[4]);
+      ys.push(matrix[1] * x + matrix[3] * y + matrix[5]);
+    }
     const bbox = [
-      Math.floor(b[0] * scale),
-      Math.floor(b[1] * scale),
-      Math.ceil(b[2] * scale),
-      Math.ceil(b[3] * scale),
+      Math.floor(Math.min(...xs) + 0.001),
+      Math.floor(Math.min(...ys) + 0.001),
+      Math.ceil(Math.max(...xs) - 0.001),
+      Math.ceil(Math.max(...ys) - 0.001),
     ];
     // 白で塗った不透明 RGBA に直接描く (ImageData にそのまま渡せる)
     pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, bbox, true);
@@ -207,8 +214,10 @@ const num = (v) => {
  *
  * items : [{ page, x, y, w, h, img }]            画像として焼き込む書き込み
  *         [{ page, x, y, w, h, fill: [r, g, b], redact: true }]  墨消し
- *         座標は表示どおりのページ左上原点の pt。
+ *         page は画面での順番 (pages の添字)、座標は表示どおり (回転後) のページ左上原点の pt。
  * images: PNG のバイト列の配列。img はその番号 (同じ画像を複数箇所で使い回せる)。
+ * pages : [{ id, rot }] 保存するページの並び。id は元の PDF のページ番号、rot は追加の回転。
+ *         ここに無いページは保存する PDF から取り除く (中身も残さない)。
  *
  * 墨消しは、塗りつぶすだけでなく、その範囲の文字・画像・線を PDF の中身から削除する
  * (アプリ版 K-PDF3 と同じ方式):
@@ -218,7 +227,7 @@ const num = (v) => {
  * 削除に失敗した場合は例外にして保存を中止する (塗っただけの PDF は作らない)。
  * 保存時は不要になった中身を捨てて書き出す (古い中身が残らないようにする)。
  */
-function exportWithOverlays(items, images) {
+function exportWithOverlays(items, images, pages) {
   const stream = new mupdf.Stream(new BlobStreamHandle(currentFile));
   const out = mupdf.Document.openDocument(stream, "application/pdf");
   try {
@@ -228,10 +237,31 @@ function exportWithOverlays(items, images) {
     const pdf = out.asPDF();
     if (!pdf) throw new Error("PDF ではないため保存できません");
 
+    const total = pdf.countPages();
+    pages ??= Array.from({ length: total }, (_, i) => ({ id: i, rot: 0 }));
+    const reordered = pages.length !== total || pages.some((p, i) => p.id !== i);
+
+    // 1. 回転。先にページの /Rotate を書き換えておくと、この後の書き込みは
+    //    「回転後の見た目どおり」の座標でそのまま置ける。
+    for (const p of pages) {
+      if (!p.rot) continue;
+      const page = pdf.loadPage(p.id);
+      try {
+        const obj = page.getObject();
+        const cur = obj.getInheritable("Rotate");
+        const base = cur.isNull() ? 0 : cur.asNumber();
+        obj.put("Rotate", (((base + p.rot) % 360) + 360) % 360);
+      } finally {
+        page.destroy();
+      }
+    }
+
+    // 2. 書き込み。元の PDF のページ番号ごとにまとめる。
     const byPage = new Map();
     for (const it of items) {
-      if (!byPage.has(it.page)) byPage.set(it.page, []);
-      byPage.get(it.page).push(it);
+      const src = pages[it.page].id;
+      if (!byPage.has(src)) byPage.set(src, []);
+      byPage.get(src).push(it);
     }
 
     const imageRefs = new Map(); // 画像番号 -> PDF 内の画像オブジェクト
@@ -312,9 +342,12 @@ function exportWithOverlays(items, images) {
       }
     }
 
+    // 3. 削除と並べ替え
+    if (reordered) pdf.rearrangePages(pages.map((p) => p.id));
+
     // 書き足した画像を圧縮する (指定しないと無圧縮のまま入り、数 MB 単位で膨らむ)。
-    // 墨消しがあるときは、削除した中身が残らないよう不要なものを捨てて書き出す。
-    const buf = pdf.saveToBuffer(redacted ? "garbage=yes,compress=yes" : "compress=yes");
+    // 墨消しやページの削除があるときは、消した中身が残らないよう不要なものを捨てて書き出す。
+    const buf = pdf.saveToBuffer(redacted || reordered ? "garbage=yes,compress=yes" : "compress=yes");
     try {
       return new Uint8Array(buf.asUint8Array()); // wasm ヒープからコピー
     } finally {
@@ -395,14 +428,14 @@ const handlers = {
     closeDoc();
     return {};
   },
-  render({ page, scale }) {
+  render({ page, scale, rotate }) {
     if (!doc) throw new Error("文書が開かれていません");
-    const r = renderPage(page, scale);
+    const r = renderPage(page, scale, rotate);
     return { result: { page, scale, width: r.width, height: r.height, pixels: r.pixels }, transfer: [r.pixels.buffer] };
   },
-  export({ items, images }) {
+  export({ items, images, pages }) {
     if (!doc || !currentFile) throw new Error("文書が開かれていません");
-    const bytes = exportWithOverlays(items, images);
+    const bytes = exportWithOverlays(items, images, pages);
     return { result: { bytes }, transfer: [bytes.buffer] };
   },
   search({ id, query }) {

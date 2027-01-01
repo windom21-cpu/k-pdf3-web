@@ -523,3 +523,14 @@ body.tool-redact .ov.selected { pointer-events: auto; }
 .ov.redact.selected { opacity: .55; } /* 選んでいる間は下が透けて、覆えているか確かめられる */
 .redact-draft { position: absolute; pointer-events: none; background: rgba(0, 0, 0, .55); outline: 1px solid #000; }
 .redact-draft.white { background: rgba(255, 255, 255, .7); outline-color: #9aa0aa; }
+
+/* ---------- ページ操作 (PC のみ) ---------- */
+#page-ops { display: none; }
+body.can-edit #page-ops { flex: none; display: flex; align-items: center; gap: 2px; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+#page-ops .tb-btn { min-width: 32px; height: 32px; padding: 0 4px; }
+#page-ops .tb-btn svg { width: 20px; height: 20px; }
+#page-ops-label { margin-left: auto; color: var(--accent); font-size: 12px; white-space: nowrap; }
+body.can-edit .thumb.selected .thumb-box { outline-color: var(--accent); background: var(--accent-weak); box-shadow: 0 0 0 6px var(--accent-weak); }
+body.can-edit .thumb.current:not(.selected) .thumb-box { outline-color: #9db8e6; }
+#thumb-drop-line { position: absolute; left: 10px; right: 10px; height: 3px; margin-top: -2px; background: var(--accent); border-radius: 2px; pointer-events: none; z-index: 2; }
+.ol-row.gone .ol-title, .ol-row.gone .ol-page { color: #aab0ba; text-decoration: line-through; }
