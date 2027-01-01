@@ -249,6 +249,27 @@
   </form>
 </dialog>
 
+<dialog id="font-dialog">
+  <h2>文字を濃く印刷できるようにしますか</h2>
+  <div id="font-step1">
+    <p>入れた文字(明朝)を、画像ではなく「文字のまま」PDF に埋め込みます。印刷が Word と同じ濃さになり、保存した PDF で文字の検索やコピーもできます。</p>
+    <p>そのために、この PC に入っている「MS 明朝」を読み取ります。次に出るブラウザの確認で「許可」を選んでください。書体のデータはこの PC の中だけで使い、外部には送信しません。読み取りは最初の 1 回だけです。</p>
+    <p id="font-error" class="error" hidden></p>
+    <label class="font-never"><input id="font-never" type="checkbox"> 今後この案内を出さない(画像のまま保存する)</label>
+    <div class="dialog-buttons">
+      <button type="button" id="font-cancel">やめる</button>
+      <button type="button" id="font-skip">画像のまま保存</button>
+      <button type="button" id="font-load" class="primary">MS 明朝を読み込む</button>
+    </div>
+  </div>
+  <div id="font-step2" hidden>
+    <p>MS 明朝を読み込みました。今後は、明朝の文字を自動で「文字のまま」埋め込みます。</p>
+    <div class="dialog-buttons">
+      <button type="button" id="font-go" class="primary">保存に進む</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="date-dialog">
   <form id="date-form">
     <h2>日付印を作る</h2>

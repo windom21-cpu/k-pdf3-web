@@ -571,3 +571,5 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 .ghead-join { margin-left: auto; height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 4px; background: #fff; font: inherit; cursor: pointer; white-space: nowrap; }
 #grid-drop-line { position: absolute; width: 4px; background: var(--accent); border-radius: 2px; pointer-events: none; z-index: 2; }
 @media (max-width: 900px) { #grid-hint { display: none; } }
+#font-dialog { width: min(92vw, 500px); }
+.font-never { display: block; font-size: 13px; color: var(--sub); }

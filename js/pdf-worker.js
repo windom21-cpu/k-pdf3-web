@@ -223,6 +223,170 @@ function renderPage(index, scale, rotate) {
   }
 }
 
+// ---------------------------------------------------------------- 文字を「文字のまま」埋め込む
+//
+// 入れた文字 (明朝) を 900dpi の画像ではなく、MS 明朝を部分埋め込みした本物の文字として
+// PDF に書き込む。アプリ版 K-PDF3 の vector-text-layer.js と同じ方式:
+//   - 文字を画像で印刷すると、縁のぼかしが網点になって Word より薄く出る。
+//     文字のまま埋め込めば Word と同じ濃さで刷れる (アプリ版の実機検証による)。
+//   - 書体は画面側が読み取って渡す (setFont)。行の分け方と位置は画面側で決め、
+//     ここでは並べ直さない (画面と紙が必ず一致するように)。
+//   - mupdf の addFont で Identity-H として埋め込み、内容には glyph 番号を直接書く。
+//     使った字だけを残す部分埋め込みは、別の作業用 PDF で subsetFonts() を回して作る
+//     (glyph 番号はそのまま保たれる)。
+//   - 字が書体に無い場合は例外にして保存を止める (黙って字が抜けるのが一番危険)。
+//     画面側が先に probe で確かめ、無い字を含む書き込みは画像のまま保存する。
+
+let vfont = null; // { name, ttf: Uint8Array, font: mupdf.Font, gidMap: Map, memo: { key, ttf } | null }
+
+/** TTC (複数書体をまとめたファイル) から 1 書体分を取り出して単体の TTF にする。 */
+function extractTtf(bytes, index) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (o) => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+  if (tag(0) !== "ttcf") return bytes; // もともと単体
+  const numFonts = v.getUint32(8);
+  if (index >= numFonts) throw new Error("書体ファイルの中に目的の書体がありません");
+  const off = v.getUint32(12 + index * 4);
+  const numTables = v.getUint16(off + 4);
+  const tables = [];
+  for (let i = 0; i < numTables; i++) {
+    const rec = off + 12 + i * 16;
+    tables.push({ rec, offset: v.getUint32(rec + 8), length: v.getUint32(rec + 12) });
+  }
+  const headerSize = 12 + numTables * 16;
+  let dataSize = 0;
+  for (const t of tables) dataSize += (t.length + 3) & ~3;
+  const out = new Uint8Array(headerSize + dataSize);
+  const ov = new DataView(out.buffer);
+  out.set(bytes.subarray(off, off + 12), 0);
+  let cursor = headerSize;
+  let headOut = -1;
+  tables.forEach((t, i) => {
+    const rec = 12 + i * 16;
+    out.set(bytes.subarray(t.rec, t.rec + 8), rec); // tag + checksum (表の中身は変えないので流用)
+    ov.setUint32(rec + 8, cursor);
+    ov.setUint32(rec + 12, t.length);
+    out.set(bytes.subarray(t.offset, t.offset + t.length), cursor);
+    if (tag(t.rec) === "head") headOut = cursor;
+    cursor += (t.length + 3) & ~3;
+  });
+  if (headOut < 0) throw new Error("書体ファイルが壊れています");
+  ov.setUint32(headOut + 8, 0);
+  let sum = 0;
+  for (let i = 0; i < out.length; i += 4) sum = (sum + ov.getUint32(i)) >>> 0;
+  ov.setUint32(headOut + 8, (0xb1b0afba - sum) >>> 0);
+  return out;
+}
+
+function setVectorFont(bytes, name, index) {
+  const ttf = extractTtf(new Uint8Array(bytes), index || 0);
+  const v = new DataView(ttf.buffer, ttf.byteOffset, ttf.byteLength);
+  const kind = v.getUint32(0);
+  // TrueType 形式 (FontFile2 として埋め込める) だけを受け付ける
+  if (kind !== 0x00010000 && kind !== 0x74727565) throw new Error("この書体の形式には対応していません");
+  const font = new mupdf.Font(name, ttf);
+  if (font.encodeCharacter("国".codePointAt(0)) === 0) throw new Error("日本語の字が入っていない書体です");
+  try {
+    vfont?.font.destroy();
+  } catch {
+    /* ignore */
+  }
+  vfont = { name, ttf, font, gidMap: new Map(), memo: null };
+}
+
+function gidOf(cp) {
+  let gid = vfont.gidMap.get(cp);
+  if (gid === undefined) {
+    gid = vfont.font.encodeCharacter(cp);
+    vfont.gidMap.set(cp, gid);
+  }
+  return gid;
+}
+
+/** 使った字だけを残した TTF を作る。失敗したら全体を返す (大きくなるが結果は正しい)。 */
+function buildSubsetTtf(gids) {
+  const key = gids.join(",");
+  if (vfont.memo?.key === key) return vfont.memo.ttf;
+  let scratch = null;
+  let ttf = vfont.ttf;
+  try {
+    scratch = new mupdf.PDFDocument();
+    const ref = scratch.addFont(new mupdf.Font(vfont.name, vfont.ttf));
+    const hex = gids.map((g) => g.toString(16).padStart(4, "0")).join("");
+    const page = scratch.addPage([0, 0, 100, 100], 0, { Font: { F0: ref } }, `BT /F0 10 Tf <${hex}> Tj ET`);
+    scratch.insertPage(-1, page);
+    scratch.subsetFonts();
+    const ff = scratch.findPage(0).get("Resources").get("Font").get("F0").get("DescendantFonts").get(0).get("FontDescriptor").get("FontFile2");
+    if (!ff || ff.isNull()) throw new Error("FontFile2 not found");
+    const buf = ff.readStream();
+    const bytes = new Uint8Array(buf.asUint8Array()); // wasm ヒープからコピー
+    if (!bytes.length) throw new Error("empty FontFile2");
+    ttf = bytes;
+  } catch (e) {
+    console.warn("[vector-text] subset failed, embedding full font:", e?.message || e);
+  } finally {
+    try {
+      scratch?.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+  vfont.memo = { key, ttf };
+  return ttf;
+}
+
+/** 検索・コピー用の対応表 (glyph 番号 → 文字)。部分埋め込みした書体には無いので自作する。 */
+function buildToUnicodeCMap(gidToCp) {
+  const entries = [...gidToCp.entries()].sort((a, b) => a[0] - b[0]);
+  const utf16 = (cp) => {
+    const s = String.fromCodePoint(cp);
+    let hex = "";
+    for (let i = 0; i < s.length; i++) hex += s.charCodeAt(i).toString(16).padStart(4, "0");
+    return hex;
+  };
+  let body = "";
+  for (let i = 0; i < entries.length; i += 100) {
+    const chunk = entries.slice(i, i + 100);
+    body += `${chunk.length} beginbfchar\n`;
+    for (const [gid, cp] of chunk) body += `<${gid.toString(16).padStart(4, "0")}> <${utf16(cp)}>\n`;
+    body += "endbfchar\n";
+  }
+  return (
+    "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n" +
+    "/CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def\n" +
+    "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n" +
+    "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n" +
+    body +
+    "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+  );
+}
+
+/** 保存する PDF に、文字用の書体 (使う字だけ) を 1 つ埋め込む。 */
+function embedVectorFont(pdf, items) {
+  if (!vfont) throw new Error("文字を埋め込むための書体が読み込まれていません");
+  const gidSet = new Set([0]);
+  const gidToCp = new Map();
+  for (const it of items) {
+    for (const ch of it.text) {
+      const cp = ch.codePointAt(0);
+      const gid = gidOf(cp);
+      if (gid === 0) throw new Error(`書体に無い字があります: ${ch}`);
+      gidSet.add(gid);
+      if (!gidToCp.has(gid)) gidToCp.set(gid, cp);
+    }
+  }
+  const subset = buildSubsetTtf([...gidSet].sort((a, b) => a - b));
+  const ref = pdf.addFont(new mupdf.Font(vfont.name, subset));
+  ref.put("ToUnicode", pdf.addStream(buildToUnicodeCMap(gidToCp), pdf.newDictionary()));
+  return ref;
+}
+
+function textHex(text) {
+  let hex = "";
+  for (const ch of text) hex += gidOf(ch.codePointAt(0)).toString(16).padStart(4, "0");
+  return hex;
+}
+
 const num = (v) => {
   const s = v.toFixed(5);
   return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
@@ -233,6 +397,8 @@ const num = (v) => {
  * 表示中の文書は変えず、同じファイルを別に開いて加工する。
  *
  * items : [{ page, x, y, w, h, img }]            画像として焼き込む書き込み
+ *         [{ page, vtext: true, text, x, y, size, color: [r, g, b], rot }]
+ *                                                文字のまま埋め込む 1 行 (x, y はベースライン左端)
  *         [{ page, x, y, w, h, fill: [r, g, b], redact: true }]  墨消し
  *         page は画面での順番 (pages の添字)、座標は表示どおり (回転後) のページ左上原点の pt。
  * images: PNG のバイト列の配列。img はその番号 (同じ画像を複数箇所で使い回せる)。
@@ -313,6 +479,9 @@ function exportWithOverlays(items, images, pages) {
       return imageRefs.get(n);
     };
 
+    const vtexts = items.filter((it) => it.vtext);
+    const fontRef = vtexts.length ? embedVectorFont(pdf, vtexts) : null;
+
     let serial = 0;
     let redacted = false;
     for (const [pageIndex, list] of byPage) {
@@ -350,6 +519,18 @@ function exportWithOverlays(items, images, pages) {
         const oldX = res.get("XObject");
         if (oldX.isDictionary()) oldX.forEach((v, k) => xobj.put(k, v));
         res.put("XObject", xobj);
+        let fontName = null;
+        if (fontRef && list.some((it) => it.vtext)) {
+          const fonts = pdf.newDictionary();
+          const oldF = res.get("Font");
+          if (oldF.isDictionary()) oldF.forEach((v, k) => fonts.put(k, v));
+          for (let n = 0; ; n++) {
+            fontName = `KpWF${n}`;
+            if (fonts.get(fontName).isNull()) break;
+          }
+          fonts.put(fontName, fontRef);
+          res.put("Font", fonts);
+        }
         pageObj.put("Resources", res);
 
         let ops = "Q\n";
@@ -359,7 +540,17 @@ function exportWithOverlays(items, images, pages) {
           const y = it.y + bounds[1];
           // 単位正方形 (左下原点) を、表示座標の矩形に置く
           const m = mupdf.Matrix.concat([it.w, 0, 0, -it.h, x, y + it.h], inv);
-          if (it.fill) {
+          if (it.vtext) {
+            // 文字の座標系 (x 右・y 上) を、表示座標 (y 下向き) で時計回りに rot 度回して置く
+            const th = ((it.rot || 0) * Math.PI) / 180;
+            const cos = Math.cos(th);
+            const sin = Math.sin(th);
+            const tm = mupdf.Matrix.concat([cos, sin, sin, -cos, x, y], inv);
+            const hex = textHex(it.text);
+            if (hex) {
+              ops += `q BT /${fontName} ${num(it.size)} Tf ${it.color.map(num).join(" ")} rg 0 Tr ${tm.map(num).join(" ")} Tm <${hex}> Tj ET Q\n`;
+            }
+          } else if (it.fill) {
             ops += `q ${it.fill.map(num).join(" ")} rg ${m.map(num).join(" ")} cm 0 0 1 1 re f Q\n`;
           } else {
             const name = `KpW${++serial}`;
@@ -466,6 +657,18 @@ const handlers = {
   close() {
     closeDoc();
     return {};
+  },
+  /** 文字を「文字のまま」埋め込むための書体を受け取る。 */
+  setFont({ bytes, name, index }) {
+    setVectorFont(bytes, name || "MS-Mincho", index || 0);
+    return { ok: true };
+  },
+  /** 渡された文字のうち、書体に無い字を返す。 */
+  probeFont({ text }) {
+    if (!vfont) return { available: false, missing: [] };
+    const missing = new Set();
+    for (const ch of text) if (ch !== "\n" && gidOf(ch.codePointAt(0)) === 0) missing.add(ch);
+    return { available: true, missing: [...missing] };
   },
   /** 別の PDF を挿入用に開く。ページは通し番号の末尾に続く。 */
   addSource({ file }) {

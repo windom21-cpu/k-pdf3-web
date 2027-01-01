@@ -340,7 +340,8 @@ let assetsLoaded = null;
 function loadAssets() {
   assetsLoaded ??= (async () => {
     try {
-      const list = (await idb("assets", "readonly", (s) => s.getAll())) || [];
+      // 同じ保管場所に、文字埋め込み用の書体 (kind: "font") も入っているので除く
+      const list = ((await idb("assets", "readonly", (s) => s.getAll())) || []).filter((a) => a.kind !== "font");
       for (const a of list) assets.set(a.id, a);
       await Promise.all(list.map(decodeAsset));
     } catch {
@@ -1226,6 +1227,156 @@ function initThumbDrag() {
   });
 }
 
+// ---------------------------------------------------------------- 文字を「文字のまま」埋め込む
+//
+// 入れた文字 (明朝) を画像ではなく本物の文字として PDF に埋め込む (アプリ版と同じ方式。
+// 印刷が Word と同じ濃さになり、保存した PDF で検索・コピーもできる)。
+// 埋め込むには書体のデータが要るので、Chrome / Edge の「この PC の書体を読む」機能で
+// MS 明朝を 1 回だけ読み取り、端末内 (IndexedDB) に保管して使い回す。
+// 読み取れない環境 (Firefox / Safari、MS 明朝が無い PC) では、これまでどおり画像で入れる。
+
+const VFONT_KEY = "kpdf3web.vfont"; // "1" = 書体を保管済み
+const VFONT_ASK_KEY = "kpdf3web.vfontAsk"; // "never" = 案内を出さない
+const VFONT_ID = "__vfont";
+let vfontSent = false; // この起動中に worker へ渡したか
+let vfontSkip = false; // この起動中は「画像のまま」を選んだ
+let fontProceed = null;
+
+const isMinchoText = (ov) => ov.type === "text" && (ov.props.fontId || "mincho") === "mincho";
+
+async function storeVectorFont(blob, name, index) {
+  const bytes = await blob.arrayBuffer();
+  await api.call("setFont", { bytes, name, index }, [bytes]); // 使えない書体ならここで失敗する
+  vfontSent = true;
+  await idb("assets", "readwrite", (s) => s.put({ id: VFONT_ID, kind: "font", name, index, blob }));
+  localStorage.setItem(VFONT_KEY, "1");
+}
+
+/** 保管してある書体を worker に渡す。使える状態なら true。 */
+async function ensureVectorFont() {
+  if (vfontSent) return true;
+  if (localStorage.getItem(VFONT_KEY) !== "1") return false;
+  try {
+    const rec = await idb("assets", "readonly", (s) => s.get(VFONT_ID));
+    if (!rec?.blob) throw new Error("no font");
+    const bytes = await rec.blob.arrayBuffer();
+    await api.call("setFont", { bytes, name: rec.name, index: rec.index || 0 }, [bytes]);
+    vfontSent = true;
+    return true;
+  } catch {
+    localStorage.removeItem(VFONT_KEY); // 保管が消えていた。次の保存でもう一度案内する
+    return false;
+  }
+}
+
+function shouldAskFont() {
+  return (
+    !!window.queryLocalFonts &&
+    !vfontSkip &&
+    localStorage.getItem(VFONT_KEY) !== "1" &&
+    localStorage.getItem(VFONT_ASK_KEY) !== "never" &&
+    overlays.some((ov) => isMinchoText(ov) && disp(ov) >= 0)
+  );
+}
+
+function askFont(proceed) {
+  fontProceed = proceed;
+  $("font-error").hidden = true;
+  $("font-step1").hidden = false;
+  $("font-step2").hidden = true;
+  $("font-never").checked = false;
+  $("font-load").disabled = false;
+  $("font-dialog").showModal();
+}
+
+function initFontDialog() {
+  const dlg = $("font-dialog");
+  const go = () => {
+    dlg.close();
+    const f = fontProceed;
+    fontProceed = null;
+    f?.();
+  };
+  $("font-load").addEventListener("click", async () => {
+    $("font-load").disabled = true;
+    $("font-error").hidden = true;
+    try {
+      const fonts = await window.queryLocalFonts({ postscriptNames: ["MS-Mincho"] });
+      const f = fonts.find((x) => x.postscriptName === "MS-Mincho");
+      if (!f) throw new Error("この PC で MS 明朝を読み取れませんでした(許可されなかったか、MS 明朝が入っていません)。");
+      await storeVectorFont(await f.blob(), "MS-Mincho", 0); // msmincho.ttc の 1 つ目が MS 明朝
+      $("font-step1").hidden = true;
+      $("font-step2").hidden = false;
+    } catch (e) {
+      $("font-error").textContent = e?.name === "NotAllowedError" || e?.name === "SecurityError" ? "書体の読み取りが許可されませんでした。" : String(e?.message || e);
+      $("font-error").hidden = false;
+      $("font-load").disabled = false;
+    }
+  });
+  $("font-go").addEventListener("click", go);
+  $("font-skip").addEventListener("click", () => {
+    vfontSkip = true;
+    if ($("font-never").checked) localStorage.setItem(VFONT_ASK_KEY, "never");
+    go();
+  });
+  $("font-cancel").addEventListener("click", () => {
+    fontProceed = null;
+    dlg.close();
+  });
+
+  // 動作確認用: ?vfont=同じサイト内の TTF で、書体の読み取りを代用する (画面の明朝もその書体にする)
+  const test = new URLSearchParams(location.search).get("vfont");
+  if (test) {
+    const url = new URL(test, location.href);
+    if (url.origin === location.origin) {
+      fetch(url)
+        .then((r) => r.blob())
+        .then(async (blob) => {
+          const face = new FontFace("MS Mincho", await blob.arrayBuffer());
+          document.fonts.add(await face.load());
+          await storeVectorFont(blob, "TestMincho", 0);
+          for (const ov of overlays) measure(ov);
+          refreshAll();
+          document.body.dataset.vfont = "ready";
+        })
+        .catch((e) => {
+          document.body.dataset.vfont = "error: " + (e?.message || e);
+        });
+    }
+  }
+}
+
+const hexRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+
+/** 文字の書き込み 1 件を、1 行ずつの「文字のまま」の指示にする (位置は drawText と同じ計算)。 */
+function vectorTextItems(ov, at) {
+  const p = ov.props;
+  measureCtx.font = fontCss(p, p.fontSize);
+  const m = measureCtx.measureText("国");
+  const asc = m.fontBoundingBoxAscent ?? p.fontSize * 0.88;
+  const desc = m.fontBoundingBoxDescent ?? p.fontSize * 0.12;
+  const lineH = LINE_H * p.fontSize;
+  const rot = ov.rot || 0;
+  const swap = rot === 90 || rot === 270;
+  const w0 = swap ? ov.h : ov.w;
+  const h0 = swap ? ov.w : ov.h;
+  const color = hexRgb(COLORS[p.color] || COLORS.black);
+  const out = [];
+  p.text.split("\n").forEach((line, i) => {
+    if (!line) return;
+    const lx = PAD;
+    const ly = PAD + i * lineH + (lineH - (asc + desc)) / 2 + asc;
+    // ページを回した後の書き込みは、drawOverlay と同じ向きに回す
+    let x = lx;
+    let y = ly;
+    if (rot === 90) [x, y] = [h0 - ly, lx];
+    else if (rot === 180) [x, y] = [w0 - lx, h0 - ly];
+    else if (rot === 270) [x, y] = [ly, w0 - lx];
+    out.push({ page: at, vtext: true, text: line, x: ov.x + x, y: ov.y + y, size: p.fontSize, color, rot });
+  });
+  return out;
+}
+
 // ---------------------------------------------------------------- PDF として保存
 
 const canvasToPng = (canvas) =>
@@ -1233,7 +1384,7 @@ const canvasToPng = (canvas) =>
     canvas.toBlob((blob) => (blob ? resolve(blob.arrayBuffer()) : reject(new Error("画像化に失敗しました"))), "image/png");
   });
 
-async function save() {
+async function save(opts) {
   commitEditing();
   const d = api.state.doc;
   if (!d) return;
@@ -1241,6 +1392,8 @@ async function save() {
     api.toast("書き込みもページの変更もないので、保存する変更はありません。");
     return;
   }
+  // 初回だけ: 文字を「文字のまま」埋め込むための書体を読み取るか尋ねる
+  if (opts?.asked !== true && shouldAskFont()) return askFont(() => save({ asked: true }));
 
   // 保存先はボタンを押した直後に聞く (ブラウザの決まり)。使えないブラウザではダウンロードにする。
   let handle = null;
@@ -1258,14 +1411,15 @@ async function save() {
 
   api.setBusy(true, "保存しています…");
   try {
-    const { bytes, redactCount } = await exportPdf(api.getOrder());
+    const { bytes, redactCount, vectorCount } = await exportPdf(api.getOrder());
     const blob = new Blob([bytes], { type: "application/pdf" });
+    const notes = (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : "") + (vectorCount ? `(文字 ${vectorCount} 件は文字のまま埋め込み)` : "");
 
     if (handle) {
       const w = await handle.createWritable();
       await w.write(blob);
       await w.close();
-      api.toast(`保存しました: ${handle.name}` + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
+      api.toast(`保存しました: ${handle.name}` + notes, 7000);
       // 開いている PDF 自身に上書きした場合は、読み取り元が変わるので開き直す
       let readable = true;
       try {
@@ -1276,7 +1430,7 @@ async function save() {
       if (!readable) api.openFile(await handle.getFile());
     } else {
       download(blob, d.name);
-      api.toast("書き込み済みの PDF をダウンロードしました。" + (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : ""), 7000);
+      api.toast("書き込み済みの PDF をダウンロードしました。" + notes, 7000);
     }
   } catch (e) {
     api.toast("保存できませんでした: " + (e?.message || e), 9000);
@@ -1306,9 +1460,25 @@ async function exportPdf(order) {
     const imageIndex = new Map();
     const canvas = document.createElement("canvas");
     let redactCount = 0;
+    let vectorCount = 0;
+
+    // 文字のまま埋め込めるか。書体に無い字を含む書き込みだけは画像のまま入れる
+    const inExport = (ov) => indexOfId.has(ov.page);
+    let missing = null;
+    if (overlays.some((ov) => isMinchoText(ov) && inExport(ov)) && (await ensureVectorFont())) {
+      const text = overlays.filter((ov) => isMinchoText(ov) && inExport(ov)).map((ov) => ov.props.text).join("");
+      const r = await api.call("probeFont", { text });
+      if (r.available) missing = new Set(r.missing);
+    }
+
     for (const ov of overlays) {
       const at = indexOfId.get(ov.page) ?? -1;
       if (at < 0) continue; // 削除したページ・このパートに入らないページの書き込み
+      if (missing && isMinchoText(ov) && ![...ov.props.text].some((ch) => missing.has(ch))) {
+        items.push(...vectorTextItems(ov, at));
+        vectorCount++;
+        continue;
+      }
       let img;
       if (ov.type === "redaction") {
         redactCount++;
@@ -1334,7 +1504,7 @@ async function exportPdf(order) {
     }
     canvas.width = canvas.height = 0;
     const r = await api.call("export", { items, images, pages: order }, images);
-    return { bytes: r.bytes, redactCount };
+    return { bytes: r.bytes, redactCount, vectorCount };
   }
 }
 
@@ -1343,10 +1513,11 @@ async function exportPdf(order) {
  * フォルダを選べるブラウザ (Chrome / Edge) ではそのフォルダへ、そうでなければ順にダウンロードする。
  * 開いている PDF と作業中の内容は変えない。
  */
-export async function splitSave(parts) {
+export async function splitSave(parts, opts) {
   commitEditing();
   const d = api.state.doc;
   if (!d || !parts.length) return;
+  if (opts?.asked !== true && shouldAskFont()) return askFont(() => splitSave(parts, { asked: true }));
 
   let dir = null;
   if (window.showDirectoryPicker) {
@@ -1622,6 +1793,7 @@ export function init(a) {
     insertPdfs(files);
   });
   initThumbDrag();
+  initFontDialog();
 
   $("btn-undo").addEventListener("click", undo);
   $("btn-redo").addEventListener("click", redo);
@@ -1640,7 +1812,7 @@ export function init(a) {
       save();
       return;
     }
-    if ($("date-dialog").open) return;
+    if ($("date-dialog").open || $("font-dialog").open) return;
     if (key === "escape" && !$("stamp-pop").hidden) return closeStampPop();
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
