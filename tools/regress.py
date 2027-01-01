@@ -328,7 +328,34 @@ def run(c):
     px = json.loads(c.ev("(()=>{const cv=document.querySelector('.page.rendered canvas'); const d=cv.getContext('2d').getImageData(Math.round(cv.width*%f), Math.round(cv.height*%f), 1, 1).data; return JSON.stringify([d[0],d[1],d[2]])})()" % (box[0], box[1])))
     check("吹き出しの上から墨消しをすると、保存した PDF でも黒が上に来る", max(px) < 60, px)
 
+    # ---- タブレット: ページを 1 回タップで上の帯を消す / 出す。ダブルタップ (拡大) では切り替わらない
     problems = c.problems()
+    c.size(1024, 768, dpr=2, mobile=True)
+    c.go(BASE + "index.html?src=tools/.tmp/sample40.pdf&tablet=1")
+    c.wait("document.querySelectorAll('.page.rendered').length>0", 40)
+    time.sleep(1)
+
+    def tap(x, y):
+        c.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[{"x": x, "y": y}])
+        c.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+
+    bars = lambda: c.ev("document.body.classList.contains('bars-hidden')")
+    page_top = lambda: c.ev("Math.round(document.querySelector('.page').getBoundingClientRect().top)")
+    c.ev("document.getElementById('viewer').scrollTop = 400")
+    time.sleep(0.5)
+    top0 = page_top()
+    tap(600, 400)
+    time.sleep(0.7)
+    check("タブレット: タップで上の帯が消え、ページは動かない", bars() and page_top() == top0 and c.ev("getComputedStyle(document.getElementById('toolbar')).display") == "none", (bars(), top0, page_top()))
+    tap(600, 400)
+    time.sleep(0.7)
+    check("タブレット: もう一度タップで帯が戻る", not bars() and page_top() == top0)
+    tap(600, 400)
+    time.sleep(0.1)
+    tap(600, 400)
+    time.sleep(0.9)
+    check("タブレット: ダブルタップでは帯は切り替わらず、拡大する", not bars() and c.ev("document.getElementById('btn-fit').textContent") != "幅")
+    problems += c.problems()
     check("ブラウザのエラーが出ていない", not problems, problems[:3])
 
 

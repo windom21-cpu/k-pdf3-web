@@ -725,3 +725,7 @@ body.tool-shape .ov.selected, body.tool-callout .ov.selected { pointer-events: a
 /* ---------- サムネイル・一覧に重ねる書き込み ---------- */
 .ov-mini-wrap { position: relative; display: block; flex: none; }
 .thumb canvas.ov-mini, .gbox canvas.ov-mini { position: absolute; left: 0; top: 0; width: 100%; height: 100%; max-width: none; max-height: none; background: none; box-shadow: none; pointer-events: none; }
+
+/* ---------- タブレット: ページをタップして上の帯を消す / 出す ---------- */
+body.bars-hidden #toolbar, body.bars-hidden #tabbar { display: none; }
+body.bars-hidden #body { padding-top: env(safe-area-inset-top); background: var(--viewer-bg); }

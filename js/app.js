@@ -419,6 +419,7 @@ function closeDoc() {
   $("btn-hit-next").disabled = true;
   content.style.width = content.style.height = "";
   document.body.classList.remove("has-doc");
+  setBarsHidden(false);
   document.title = "K-PDF3 Web";
   $("doc-title").textContent = "";
   $("doc-title").title = "";
@@ -455,6 +456,11 @@ function initDoc(file, info, opts) {
     sumH: 0,
   };
   document.body.classList.add("has-doc");
+  if (COARSE && !localStorage.getItem("kpdf3web.barsTip")) {
+    // タブレットで最初に PDF を開いたときに 1 回だけ案内する
+    localStorage.setItem("kpdf3web.barsTip", "1");
+    toast("ページをタップすると、上の帯を消したり出したりできます。", 7000);
+  }
   $("doc-title").textContent = state.doc.name;
   $("doc-title").title = state.doc.name;
   document.title = `${state.doc.name} — K-PDF3 Web`;
@@ -1440,7 +1446,8 @@ viewer.addEventListener(
       tap = null;
     } else if (e.touches.length === 1) {
       const t = e.touches[0];
-      tapStart = { x: t.clientX, y: t.clientY, time: performance.now() };
+      // 惰性で流れているスクロールを止めるためのタップは、帯の出し入れに数えない
+      tapStart = { x: t.clientX, y: t.clientY, time: performance.now(), scrolling: performance.now() - lastScrollAt < 200 };
     }
   },
   { passive: false },
@@ -1475,6 +1482,7 @@ const endPinch = (e) => {
     const t = e.changedTouches[0];
     const now = performance.now();
     const still = Math.hypot(t.clientX - tapStart.x, t.clientY - tapStart.y) < 12 && now - tapStart.time < 300;
+    clearTimeout(barsTimer);
     if (still && tap && now - tap.time < 350 && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 40) {
       e.preventDefault();
       tap = null;
@@ -1482,12 +1490,28 @@ const endPinch = (e) => {
       else setZoom(state.zoom * 2, t.clientX, t.clientY);
     } else {
       tap = still ? { x: t.clientX, y: t.clientY, time: now } : null;
+      // 1 回だけのタップ: 上の帯 (ツールバーとタブ) を消す / 出す。タブレットのみ。
+      // ダブルタップ (拡大) と区別するため、2 回目が来ないのを少し待ってから切り替える
+      if (tap && COARSE && !tapStart.scrolling && e.target.closest?.("#content")) {
+        barsTimer = setTimeout(() => setBarsHidden(!document.body.classList.contains("bars-hidden")), 360);
+      }
     }
     tapStart = null;
   }
 };
 let tap = null;
 let tapStart = null;
+let barsTimer = 0;
+let lastScrollAt = 0;
+viewer.addEventListener("scroll", () => (lastScrollAt = performance.now()), { passive: true });
+
+/** 上の帯を消す / 出す。表示が広がった (狭まった) 分だけ送りを直して、ページが動いて見えないようにする。 */
+function setBarsHidden(hidden) {
+  if (document.body.classList.contains("bars-hidden") === hidden) return;
+  const before = viewer.getBoundingClientRect().top;
+  document.body.classList.toggle("bars-hidden", hidden);
+  viewer.scrollTop += viewer.getBoundingClientRect().top - before;
+}
 viewer.addEventListener("touchend", endPinch, { passive: false });
 viewer.addEventListener("touchcancel", endPinch, { passive: false });
 
