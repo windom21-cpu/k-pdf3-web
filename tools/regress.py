@@ -300,8 +300,28 @@ def run(c):
     time.sleep(0.2)
     drag(P(0.74, 0.17), P(0.95, 0.24))
     esc(); esc()
+    # 後から置いた墨消しに完全に隠れた書き込みは、保存しない
+    c.ev("document.getElementById('btn-text').click()")
+    click(*P(0.13, 0.128))
+    time.sleep(0.3)
+    c.call("Input.insertText", text="HIDEME")
+    esc(); esc()
+    c.ev("document.getElementById('btn-redact').click()")
+    time.sleep(0.2)
+    drag(P(0.1, 0.113), P(0.45, 0.143))
+    esc(); esc()
     box = json.loads(c.ev("(()=>{const e=document.querySelector('.ov.callout').getBoundingClientRect(), p=document.querySelector('.page').getBoundingClientRect(); return JSON.stringify([(e.left+e.width/2-p.left)/p.width, (e.top+e.height/2-p.top)/p.height])})()"))
-    save()
+    data = save()
+    note = toast()
+    streams = b""
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+        try:
+            streams += zlib.decompress(m.group(1))
+        except Exception:
+            pass
+    # 画像として入るのは "INSIDE" と吹き出しの文字の 2 つ。隠した "HIDEME" の分は入らない
+    n_img = len(re.findall(rb"/KpW\d+ Do", streams))
+    check("墨消しに完全に隠れた書き込みは保存されない", n_img == 2 and "隠れた書き込み 1 個" in note, (n_img, note))
     open_blob("rev_shape_saved.pdf")
     goto(1)
     time.sleep(0.8)

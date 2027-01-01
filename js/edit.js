@@ -1998,10 +1998,11 @@ async function save(opts) {
 
   api.setBusy(true, "保存しています…");
   try {
-    const { bytes, redactCount, vectorCount, secure, decrypted } = await exportPdf(api.getOrder());
+    const { bytes, redactCount, vectorCount, hiddenCount, secure, decrypted } = await exportPdf(api.getOrder());
     const blob = new Blob([bytes], { type: "application/pdf" });
     const notes =
       (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : "") +
+      (hiddenCount ? `(墨消しに隠れた書き込み ${hiddenCount} 個は保存していません)` : "") +
       (vectorCount ? `(文字 ${vectorCount} 件は文字のまま埋め込み)` : "") +
       (secure ? "(作成者などの情報を消去済み)" : "") +
       (decrypted ? "(パスワード・制限は外して保存)" : "");
@@ -2114,6 +2115,43 @@ function download(blob, name) {
 }
 
 /**
+ * 後から置いた墨消しに完全に隠れている書き込み (文字・吹き出し・図形・スタンプ) を探す。
+ * 見えないのに保存ファイルには入ってしまうのを防ぐため、保存から外す。
+ * 「後から」= 書き込んだ順で後ろ (画面で黒が上に来るもの)。いくつかの墨消しを合わせて隠れている場合も含む。
+ * 一部でも見えているもの、墨消しの上に後から書いたものは対象外。
+ */
+function hiddenByRedaction(list) {
+  const hidden = new Set();
+  const EPS = 0.01;
+  list.forEach((ov, idx) => {
+    if (ov.type === "redaction") return;
+    const e = extentOf(ov); // 吹き出しは、指している先までを含めた範囲で見る
+    const x0 = ov.x - e.l;
+    const y0 = ov.y - e.t;
+    const x1 = ov.x + ov.w + e.r;
+    const y1 = ov.y + ov.h + e.b;
+    const covers = list
+      .slice(idx + 1)
+      .filter((r) => r.type === "redaction" && r.page === ov.page && r.x < x1 && r.x + r.w > x0 && r.y < y1 && r.y + r.h > y0);
+    if (!covers.length) return;
+    // 書き込みの範囲を墨消しの辺で細かく区切り、どの区画も墨消しのどれかに入っていれば「完全に隠れている」
+    const cut = (lo, hi, vals) => [...new Set([lo, hi, ...vals.filter((v) => v > lo && v < hi)])].sort((a, b) => a - b);
+    const xs = cut(x0, x1, covers.flatMap((r) => [r.x, r.x + r.w]));
+    const ys = cut(y0, y1, covers.flatMap((r) => [r.y, r.y + r.h]));
+    for (let i = 0; i + 1 < xs.length; i++) {
+      for (let j = 0; j + 1 < ys.length; j++) {
+        const cx = (xs[i] + xs[i + 1]) / 2;
+        const cy = (ys[j] + ys[j + 1]) / 2;
+        if (xs[i + 1] - xs[i] < EPS || ys[j + 1] - ys[j] < EPS) continue;
+        if (!covers.some((r) => cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h)) return;
+      }
+    }
+    hidden.add(ov.id);
+  });
+  return hidden;
+}
+
+/**
  * order = [{ id, rot }] のページだけで PDF を作る (書き込み・墨消し・回転を反映)。
  * 全体の保存にも、パートごとの分割保存にも使う。
  */
@@ -2129,7 +2167,9 @@ async function exportPdf(order) {
     let vectorCount = 0;
 
     // 文字のまま埋め込めるか。書体に無い字を含む書き込みだけは画像のまま入れる
-    const inExport = (ov) => indexOfId.has(ov.page);
+    const hidden = hiddenByRedaction(overlays);
+    let hiddenCount = 0;
+    const inExport = (ov) => indexOfId.has(ov.page) && !hidden.has(ov.id);
     let missing = null;
     if (overlays.some((ov) => isMinchoText(ov) && inExport(ov)) && (await ensureVectorFont())) {
       const text = overlays.filter((ov) => isMinchoText(ov) && inExport(ov)).map((ov) => ov.props.text).join("");
@@ -2140,6 +2180,10 @@ async function exportPdf(order) {
     for (const real of overlays) {
       const at = indexOfId.get(real.page) ?? -1;
       if (at < 0) continue; // 削除したページ・このパートに入らないページの書き込み
+      if (hidden.has(real.id)) {
+        hiddenCount++; // 後から置いた墨消しに完全に隠れている。見えないものをファイルに残さない
+        continue;
+      }
       // 図形と吹き出しの枠は、線のまま書く。吹き出しの文字は、この後「文字」と同じ扱いで入れる
       if (real.type === "shape" || real.type === "callout") items.push(pathItem(real, at));
       if (real.type === "shape") continue;
@@ -2180,7 +2224,7 @@ async function exportPdf(order) {
     canvas.width = canvas.height = 0;
     const secure = secureOn();
     const r = await api.call("export", { items, images, pages: order, secure }, images);
-    return { bytes: r.bytes, redactCount, vectorCount, secure, decrypted: !!r.decrypted };
+    return { bytes: r.bytes, redactCount, vectorCount, hiddenCount, secure, decrypted: !!r.decrypted };
   }
 }
 
