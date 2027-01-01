@@ -45,6 +45,7 @@
 
   <div class="tb-group" id="edit-group">
     <button id="btn-text" class="tb-btn tb-text" title="文字を入れる(ページ上の入れたい場所をクリック)">文字</button>
+    <button id="btn-stamp" class="tb-btn tb-text" title="スタンプを押す(日付・定型・画像)">スタンプ</button>
     <button id="btn-undo" class="tb-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7L5 11l4 4M5 11h9a5 5 0 0 1 0 10h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button>
@@ -60,19 +61,19 @@
 </header>
 
 <div id="propbar" hidden>
-  <label>書体
+  <label class="for-text">書体
     <select id="prop-font">
       <option value="mincho">明朝</option>
       <option value="gothic">ゴシック</option>
     </select>
   </label>
-  <label>大きさ
+  <label class="for-text">大きさ
     <select id="prop-size">
       <option>8</option><option>9</option><option>10</option><option>10.5</option><option>11</option><option selected>12</option>
       <option>14</option><option>16</option><option>18</option><option>24</option><option>36</option>
     </select>
   </label>
-  <label>色
+  <label class="for-color">色
     <select id="prop-color">
       <option value="black">黒</option>
       <option value="red">赤</option>
@@ -80,7 +81,9 @@
     </select>
   </label>
   <button id="btn-delete" class="tb-btn tb-text" disabled>削除</button>
-  <span class="propbar-hint">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
+  <span class="propbar-hint hint-text">ページをクリックして入力 / ダブルクリックで修正 / ドラッグで移動</span>
+  <span class="propbar-hint hint-placing">ページをクリックして押す(続けて押せます)/ Esc で終了</span>
+  <span class="propbar-hint hint-stamp">ドラッグで移動 / 右下の角をドラッグで大きさ変更</span>
 </div>
 
 <div id="body">
@@ -136,6 +139,36 @@
     <div id="drop-overlay" hidden><div>ここに PDF を放して開く</div></div>
   </main>
 </div>
+
+<div id="stamp-pop" hidden>
+  <div id="stamp-list"></div>
+  <div class="stamp-row">
+    <label>色
+      <select id="stamp-color">
+        <option value="red">朱</option>
+        <option value="black">黒</option>
+        <option value="blue">青</option>
+      </select>
+    </label>
+    <label>枠
+      <select id="stamp-frame">
+        <option value="rect">四角</option>
+        <option value="circle">丸</option>
+        <option value="none">なし</option>
+      </select>
+    </label>
+    <form id="stamp-custom-form">
+      <input id="stamp-custom" type="text" placeholder="好きな文字(例: 秘)" autocomplete="off">
+      <button type="submit" class="tb-btn tb-text">作る</button>
+    </form>
+  </div>
+  <div class="stamp-row">
+    <button id="stamp-image-btn" type="button" class="tb-btn tb-text">画像を登録…</button>
+    <label><input id="stamp-transparent" type="checkbox" checked> 白地を透明にする(印影のスキャン向け)</label>
+    <input id="stamp-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" hidden>
+  </div>
+</div>
+<div id="stamp-ghost" hidden><canvas></canvas></div>
 
 <div id="busy" hidden><div class="spinner"></div><span id="busy-text">読み込み中…</span></div>
 <div id="toast" hidden></div>

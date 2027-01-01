@@ -205,9 +205,10 @@ const num = (v) => {
  * 書き込み (PNG 画像) を各ページに焼き込んだ PDF を作る。
  * 表示中の文書は変えず、同じファイルを別に開いて加工する。
  *
- * items: [{ page, x, y, w, h, png }] — 座標は表示どおりのページ左上原点の pt。
+ * items : [{ page, x, y, w, h, img }] — 座標は表示どおりのページ左上原点の pt。
+ * images: PNG のバイト列の配列。img はその番号 (同じ画像を複数箇所で使い回せる)。
  */
-function exportWithOverlays(items) {
+function exportWithOverlays(items, images) {
   const stream = new mupdf.Stream(new BlobStreamHandle(currentFile));
   const out = mupdf.Document.openDocument(stream, "application/pdf");
   try {
@@ -222,6 +223,16 @@ function exportWithOverlays(items) {
       if (!byPage.has(it.page)) byPage.set(it.page, []);
       byPage.get(it.page).push(it);
     }
+
+    const imageRefs = new Map(); // 画像番号 -> PDF 内の画像オブジェクト
+    const imageRef = (n) => {
+      if (!imageRefs.has(n)) {
+        const image = new mupdf.Image(new Uint8Array(images[n]));
+        imageRefs.set(n, pdf.addImage(image));
+        image.destroy();
+      }
+      return imageRefs.get(n);
+    };
 
     let serial = 0;
     for (const [pageIndex, list] of byPage) {
@@ -245,11 +256,8 @@ function exportWithOverlays(items) {
 
         let ops = "Q\n";
         for (const it of list) {
-          const image = new mupdf.Image(new Uint8Array(it.png));
-          const ref = pdf.addImage(image);
-          image.destroy();
           const name = `KpW${++serial}`;
-          xobj.put(name, ref);
+          xobj.put(name, imageRef(it.img));
           const x = it.x + bounds[0];
           const y = it.y + bounds[1];
           // 画像の単位正方形 (左下原点) を、表示座標の矩形に置く
@@ -357,9 +365,9 @@ const handlers = {
     const r = renderPage(page, scale);
     return { result: { page, scale, width: r.width, height: r.height, pixels: r.pixels }, transfer: [r.pixels.buffer] };
   },
-  export({ items }) {
+  export({ items, images }) {
     if (!doc || !currentFile) throw new Error("文書が開かれていません");
-    const bytes = exportWithOverlays(items);
+    const bytes = exportWithOverlays(items, images);
     return { result: { bytes }, transfer: [bytes.buffer] };
   },
   search({ id, query }) {

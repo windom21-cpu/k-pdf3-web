@@ -1,48 +1,74 @@
 // K-PDF3 Web — 編集機能 (PC 向け、試作)。
 //
-// いまあるのは「文字入れ」と「書き込みを焼き込んだ PDF の保存」。
+// いまあるのは「文字入れ」「スタンプ (日付・定型文字・画像)」と
+// 「書き込みを焼き込んだ PDF の保存」。
 // タブレット (指で操作する端末) では編集機能そのものを出さない。
 //
 // 書き込み (overlay) の持ち方はアプリ版 K-PDF3 に合わせている:
-//   { id, page, type: "text", x, y, w, h, props: { text, fontSize, fontId, color } }
-//   座標は表示どおりのページ左上を原点にした pt (72dpi)。
+//   { id, page, type, x, y, w, h, props }   座標は表示どおりのページ左上原点の pt (72dpi)
+//   type "text"  : props { text, fontSize, fontId, color }
+//   type "stamp" : props { kind: "text-frame", text, fontSize, color, frame }
+//                  props { kind: "image", assetId }
 //
-// 画面に出す文字と保存する文字は、同じ関数 (drawText) で canvas に描く。
+// 画面に出す内容と保存する内容は、同じ関数 (drawOverlay) で canvas に描く。
 // 画面と保存結果で位置や改行がずれないようにするため。
 
 const $ = (id) => document.getElementById(id);
 
-const PAD = 2; // 枠と文字の間 (pt)
+const PAD = 2; // 文字枠と文字の間 (pt)
 const LINE_H = 1.3;
 const EXPORT_DPI = 900; // アプリ版と同じ解像度で焼き込む
 const EXPORT_MAX_PX = 8192;
+const STAMP_MIN = 8; // スタンプの最小辺 (pt)
+const IMAGE_MAX_PX = 1600; // 登録する画像の最大辺
 
 const FONTS = {
   mincho: '"MS 明朝", "MS Mincho", "Hiragino Mincho ProN", "Yu Mincho", "IPAexMincho", "Noto Serif JP", serif',
   gothic: '"MS ゴシック", "MS Gothic", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif',
 };
-const COLORS = { black: "#000000", red: "#d00000", blue: "#0033cc" };
+const COLORS = { black: "#000000", red: "#cc0000", blue: "#0033cc" };
+
+// 組み込みのスタンプ。日付は押した時点の日付になる。
+const STAMP_TEMPLATES = [
+  { id: "date-numeric", label: "日付(短)", frame: "rect", fontSize: 13, w: 90, h: 40, text: () => dateText("numeric") },
+  { id: "date-kanji", label: "日付(令和)", frame: "rect", fontSize: 13, w: 130, h: 40, text: () => dateText("kanji") },
+  { id: "utsushi", label: "写", frame: "rect", fontSize: 20, text: () => "写" },
+  { id: "fukuhon", label: "副本", frame: "rect", fontSize: 20, text: () => "副本" },
+  { id: "seihon", label: "正本", frame: "rect", fontSize: 20, text: () => "正本" },
+  { id: "in", label: "印", frame: "circle", fontSize: 14, w: 60, h: 60, text: () => "印" },
+];
+
+function dateText(kind) {
+  const d = new Date();
+  const reiwa = d.getFullYear() - 2018; // 令和元年 = 2019 年
+  if (kind === "kanji") return `令和${reiwa}年${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${reiwa}.${d.getMonth() + 1}.${d.getDate()}`;
+}
 
 let api = null;
 let overlays = [];
 let docKey = null;
 let selectedId = null;
-let editing = null; // { ov, textarea, before }
-let tool = "select";
+let editing = null; // { ov, textarea, before, isNew }
+let tool = "select"; // "select" | "text" | "stamp"
+let stampSpec = null; // これから押すスタンプ { w, h, props }
 let undoStack = [];
 let redoStack = [];
 const defaults = { fontId: "mincho", fontSize: 12, color: "black" };
+const stampDefaults = { color: "red", frame: "rect" };
 const measureCtx = document.createElement("canvas").getContext("2d");
 
 export const canEdit = !matchMedia("(pointer: coarse)").matches;
 
-// ---------------------------------------------------------------- 文字の採寸と描画
+// ---------------------------------------------------------------- 採寸と描画
 
 function fontCss(props, px) {
   return `${px}px ${FONTS[props.fontId] || FONTS.mincho}`;
 }
+const stampFont = (px) => `bold ${px}px ${FONTS.gothic}`;
 
 function measure(ov) {
+  if (ov.type !== "text") return;
   const p = ov.props;
   measureCtx.font = fontCss(p, 100);
   let maxW = 0;
@@ -52,7 +78,13 @@ function measure(ov) {
   ov.h = lines.length * LINE_H * p.fontSize + PAD * 2;
 }
 
-/** ctx は pt 単位、原点は overlay の左上。 */
+/** 文字スタンプの大きさ (幅は文字数に合わせる)。 */
+function stampTextSize(text, fontSize) {
+  measureCtx.font = stampFont(100);
+  const tw = (measureCtx.measureText(text).width / 100) * fontSize;
+  return { w: Math.max(fontSize * 2.4, tw + fontSize * 1.4), h: fontSize * 2.2 };
+}
+
 function drawText(ctx, ov) {
   const p = ov.props;
   ctx.font = fontCss(p, p.fontSize);
@@ -67,38 +99,80 @@ function drawText(ctx, ov) {
   });
 }
 
+function drawTextStamp(ctx, ov) {
+  const p = ov.props;
+  const color = COLORS[p.color] || COLORS.red;
+  const lw = Math.max(0.8, p.fontSize * 0.09);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = lw;
+  if (p.frame === "rect") {
+    ctx.strokeRect(lw / 2, lw / 2, ov.w - lw, ov.h - lw);
+  } else if (p.frame === "circle") {
+    ctx.beginPath();
+    ctx.ellipse(ov.w / 2, ov.h / 2, (ov.w - lw) / 2, (ov.h - lw) / 2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.font = stampFont(p.fontSize);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  const m = ctx.measureText(p.text);
+  // 文字の実際の高さの中央を枠の中央に合わせる
+  const asc = m.actualBoundingBoxAscent ?? p.fontSize * 0.8;
+  const desc = m.actualBoundingBoxDescent ?? 0;
+  ctx.fillText(p.text, ov.w / 2, ov.h / 2 + (asc - desc) / 2);
+  ctx.textAlign = "left";
+}
+
+/** ctx は pt 単位、原点は overlay の左上。 */
+function drawOverlay(ctx, ov) {
+  if (ov.type === "text") return drawText(ctx, ov);
+  if (ov.type === "stamp" && ov.props.kind === "text-frame") return drawTextStamp(ctx, ov);
+  if (ov.type === "stamp" && ov.props.kind === "image") {
+    const bmp = assetBitmap(ov.props.assetId);
+    if (bmp) {
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(bmp, 0, 0, ov.w, ov.h);
+    }
+  }
+}
+
 function renderToCanvas(canvas, ov, scale) {
   canvas.width = Math.max(1, Math.ceil(ov.w * scale));
   canvas.height = Math.max(1, Math.ceil(ov.h * scale));
   const ctx = canvas.getContext("2d");
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  drawText(ctx, ov);
+  drawOverlay(ctx, ov);
 }
 
 // ---------------------------------------------------------------- 端末内への保管 (IndexedDB)
+//   work   : PDF ごとの書き込み途中の内容
+//   assets : 登録したスタンプ画像 (全 PDF 共通)
 
 let dbPromise = null;
 function db() {
   dbPromise ??= new Promise((resolve, reject) => {
-    const req = indexedDB.open("kpdf3web", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("work");
+    const req = indexedDB.open("kpdf3web", 2);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains("work")) d.createObjectStore("work");
+      if (!d.objectStoreNames.contains("assets")) d.createObjectStore("assets", { keyPath: "id" });
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error("別のタブで古い版が開いています"));
   });
   return dbPromise;
 }
 
-async function loadWork(key) {
-  try {
-    const d = await db();
-    return await new Promise((resolve) => {
-      const req = d.transaction("work").objectStore("work").get(key);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
-    });
-  } catch {
-    return null;
-  }
+async function idb(store, mode, fn) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction(store, mode);
+    const req = fn(tx.objectStore(store));
+    tx.oncomplete = () => resolve(req?.result);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
 }
 
 let persistTimer = 0;
@@ -109,10 +183,8 @@ function persistSoon() {
   const data = JSON.stringify(overlays);
   persistTimer = setTimeout(async () => {
     try {
-      const d = await db();
-      const store = d.transaction("work", "readwrite").objectStore("work");
-      if (data === "[]") store.delete(key);
-      else store.put({ overlays: JSON.parse(data), updated: Date.now() }, key);
+      if (data === "[]") await idb("work", "readwrite", (s) => s.delete(key));
+      else await idb("work", "readwrite", (s) => s.put({ overlays: JSON.parse(data), updated: Date.now() }, key));
     } catch {
       if (!persistFailed) {
         persistFailed = true;
@@ -120,6 +192,76 @@ function persistSoon() {
       }
     }
   }, 300);
+}
+
+// ---------------------------------------------------------------- スタンプ画像
+
+const assets = new Map(); // id -> { id, name, blob, w, h, hidden, bitmap? }
+let assetsLoaded = null;
+
+function loadAssets() {
+  assetsLoaded ??= (async () => {
+    try {
+      const list = (await idb("assets", "readonly", (s) => s.getAll())) || [];
+      for (const a of list) assets.set(a.id, a);
+      await Promise.all(list.map(decodeAsset));
+    } catch {
+      /* 保管庫が使えなくても文字入れは使える */
+    }
+  })();
+  return assetsLoaded;
+}
+
+async function decodeAsset(a) {
+  try {
+    a.bitmap = await createImageBitmap(a.blob);
+  } catch {
+    a.bitmap = null;
+  }
+}
+
+function assetBitmap(id) {
+  return assets.get(id)?.bitmap || null;
+}
+
+// 白い紙の部分を透明にする (アプリ版と同じ考え方: 濃い部分は不透明、白は透明、境目だけなだらかに)
+function whiteToTransparent(ctx) {
+  const img = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+    const k = lum <= 0.5 ? 1 : lum >= 0.85 ? 0 : 1 - (lum - 0.5) / 0.35;
+    d[i + 3] = Math.round(d[i + 3] * k);
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+async function registerImage(file, transparent) {
+  const src = await createImageBitmap(file);
+  const k = Math.min(1, IMAGE_MAX_PX / Math.max(src.width, src.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(src.width * k));
+  canvas.height = Math.max(1, Math.round(src.height * k));
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+  src.close?.();
+  if (transparent) whiteToTransparent(ctx);
+  const blob = await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error("画像を変換できませんでした"))), "image/png"));
+  const a = { id: crypto.randomUUID(), name: file.name || "画像", blob, w: canvas.width, h: canvas.height, hidden: false };
+  await idb("assets", "readwrite", (s) => s.put(a));
+  await decodeAsset(a);
+  assets.set(a.id, a);
+  return a;
+}
+
+async function hideAsset(id) {
+  // すでに押したスタンプが消えないよう、画像そのものは残して一覧から外すだけにする
+  const a = assets.get(id);
+  if (!a) return;
+  a.hidden = true;
+  const { bitmap, ...rec } = a;
+  await idb("assets", "readwrite", (s) => s.put(rec)).catch(() => {});
 }
 
 // ---------------------------------------------------------------- 変更と取り消し
@@ -139,8 +281,7 @@ function afterChange() {
 }
 
 function undo() {
-  if (editing) return;
-  if (!undoStack.length) return;
+  if (editing || !undoStack.length) return;
   redoStack.push(JSON.stringify(overlays));
   overlays = JSON.parse(undoStack.pop());
   if (!overlays.some((o) => o.id === selectedId)) selectedId = null;
@@ -148,8 +289,7 @@ function undo() {
 }
 
 function redo() {
-  if (editing) return;
-  if (!redoStack.length) return;
+  if (editing || !redoStack.length) return;
   undoStack.push(JSON.stringify(overlays));
   overlays = JSON.parse(redoStack.pop());
   if (!overlays.some((o) => o.id === selectedId)) selectedId = null;
@@ -173,8 +313,9 @@ function buildLayer(i, p) {
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   for (const ov of overlays) {
     if (ov.page !== i) continue;
+    const selected = ov.id === selectedId;
     const el = document.createElement("div");
-    el.className = "ov" + (ov.id === selectedId ? " selected" : "");
+    el.className = "ov" + (selected ? " selected" : "");
     el.dataset.id = ov.id;
     el.style.left = ov.x * z + "px";
     el.style.top = ov.y * z + "px";
@@ -184,6 +325,12 @@ function buildLayer(i, p) {
     const canvas = document.createElement("canvas");
     renderToCanvas(canvas, ov, z * dpr);
     el.appendChild(canvas);
+    if (selected && ov.type === "stamp") {
+      const handle = document.createElement("div");
+      handle.className = "ov-handle";
+      handle.title = "ドラッグで大きさを変える";
+      el.appendChild(handle);
+    }
     layer.appendChild(el);
   }
   if (editing && editing.ov.page === i) placeTextarea();
@@ -220,6 +367,7 @@ function placeTextarea() {
 
 function startEditing(ov, isNew) {
   commitEditing();
+  if (!ov || ov.type !== "text") return;
   const p = api.state.pages.get(ov.page);
   if (!p) return;
   selectedId = ov.id;
@@ -266,13 +414,12 @@ export function commitEditing() {
   editing = null;
   ov.props.text = textarea.value.replace(/\s+$/, "");
   textarea.remove();
-  const empty = ov.props.text === "";
-  if (empty) {
+  if (ov.props.text === "") {
     overlays = overlays.filter((o) => o !== ov);
     if (selectedId === ov.id) selectedId = null;
   } else measure(ov);
   const after = JSON.stringify(overlays);
-  // 新規作成は「作る前」の状態を、編集は「編集前」の状態を取り消し先にする
+  // 新規作成は「作る前」の状態を、修正は「修正前」の状態を取り消し先にする
   const base = isNew ? JSON.stringify(JSON.parse(before).filter((o) => o.id !== ov.id)) : before;
   if (after !== base) {
     undoStack.push(base);
@@ -291,12 +438,151 @@ function createTextAt(page, x, y) {
   startEditing(ov, true);
 }
 
+// ---------------------------------------------------------------- スタンプ
+
+function textStampSpec(tmpl, text) {
+  const fontSize = tmpl.fontSize;
+  const size = tmpl.w ? { w: tmpl.w, h: tmpl.h } : stampTextSize(text, fontSize);
+  return { ...size, props: { kind: "text-frame", text, fontSize, color: stampDefaults.color, frame: tmpl.frame ?? stampDefaults.frame } };
+}
+
+function imageStampSpec(a) {
+  const k = (a.lastSize || 60) / Math.max(a.w, a.h);
+  return { w: a.w * k, h: a.h * k, props: { kind: "image", assetId: a.id } };
+}
+
+function armStamp(spec) {
+  commitEditing();
+  stampSpec = spec;
+  setTool("stamp");
+  closeStampPop();
+  drawGhost();
+}
+
+function placeStampAt(page, x, y) {
+  const s = stampSpec;
+  const ov = {
+    id: crypto.randomUUID(),
+    page,
+    type: "stamp",
+    x: Math.min(Math.max(0, x - s.w / 2), Math.max(0, api.pageW(page) - s.w)),
+    y: Math.min(Math.max(0, y - s.h / 2), Math.max(0, api.pageH(page) - s.h)),
+    w: s.w,
+    h: s.h,
+    props: { ...s.props },
+  };
+  mutate(() => {
+    overlays.push(ov);
+    selectedId = null;
+  });
+}
+
+// カーソルに付いて動く「これから押すもの」の見本
+let ghostZoom = 0;
+function drawGhost() {
+  const ghost = $("stamp-ghost");
+  if (tool !== "stamp" || !stampSpec) {
+    ghost.hidden = true;
+    return;
+  }
+  const z = api.pageZoom(api.state.current);
+  ghostZoom = z;
+  const canvas = ghost.firstElementChild;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  renderToCanvas(canvas, { type: "stamp", w: stampSpec.w, h: stampSpec.h, props: stampSpec.props }, z * dpr);
+  canvas.style.width = stampSpec.w * z + "px";
+  canvas.style.height = stampSpec.h * z + "px";
+}
+
+function moveGhost(e) {
+  const ghost = $("stamp-ghost");
+  if (tool !== "stamp" || !stampSpec) return;
+  const over = e.target.closest && e.target.closest(".page");
+  if (!over) {
+    ghost.hidden = true;
+    return;
+  }
+  const z = api.pageZoom(Number(over.dataset.page));
+  if (z !== ghostZoom) {
+    ghostZoom = z;
+    const canvas = ghost.firstElementChild;
+    canvas.style.width = stampSpec.w * z + "px";
+    canvas.style.height = stampSpec.h * z + "px";
+  }
+  ghost.hidden = false;
+  ghost.style.left = e.clientX - (stampSpec.w * z) / 2 + "px";
+  ghost.style.top = e.clientY - (stampSpec.h * z) / 2 + "px";
+}
+
+function closeStampPop() {
+  $("stamp-pop").hidden = true;
+  $("btn-stamp").classList.toggle("active", tool === "stamp");
+}
+
+function thumbButton(label, spec, onClick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "stamp-item";
+  const canvas = document.createElement("canvas");
+  const boxW = 84;
+  const boxH = 46;
+  const k = Math.min(boxW / spec.w, boxH / spec.h, 1.2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  renderToCanvas(canvas, { type: "stamp", w: spec.w, h: spec.h, props: spec.props }, k * dpr);
+  canvas.style.width = spec.w * k + "px";
+  canvas.style.height = spec.h * k + "px";
+  const box = document.createElement("span");
+  box.className = "stamp-thumb";
+  box.appendChild(canvas);
+  const cap = document.createElement("span");
+  cap.className = "stamp-cap";
+  cap.textContent = label;
+  b.append(box, cap);
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+async function openStampPop() {
+  await loadAssets();
+  $("stamp-color").value = stampDefaults.color;
+  $("stamp-frame").value = stampDefaults.frame;
+  const list = $("stamp-list");
+  list.textContent = "";
+  for (const t of STAMP_TEMPLATES) {
+    const spec = textStampSpec(t, t.text());
+    list.appendChild(thumbButton(t.label, spec, () => armStamp(textStampSpec(t, t.text()))));
+  }
+  for (const a of assets.values()) {
+    if (a.hidden || !a.bitmap) continue;
+    const wrap = document.createElement("span");
+    wrap.className = "stamp-wrap";
+    wrap.appendChild(thumbButton(a.name, imageStampSpec(a), () => armStamp(imageStampSpec(a))));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "stamp-del";
+    del.title = "一覧から外す";
+    del.textContent = "×";
+    del.addEventListener("click", async () => {
+      await hideAsset(a.id);
+      openStampPop();
+    });
+    wrap.appendChild(del);
+    list.appendChild(wrap);
+  }
+  $("stamp-pop").hidden = false;
+  $("btn-stamp").classList.add("active");
+}
+
 // ---------------------------------------------------------------- 選択・移動・道具
 
 function setTool(name) {
   tool = name;
+  if (name !== "stamp") stampSpec = null;
   document.body.classList.toggle("tool-text", name === "text");
+  document.body.classList.toggle("tool-stamp", name === "stamp");
   $("btn-text").classList.toggle("active", name === "text");
+  $("btn-stamp").classList.toggle("active", name === "stamp");
+  if (name !== "stamp") $("stamp-ghost").hidden = true;
   updateBars();
 }
 
@@ -309,12 +595,16 @@ function select(id) {
 
 function updateBars() {
   const ov = byId(selectedId);
-  const show = !!api.state.doc && (tool === "text" || !!ov);
-  $("propbar").hidden = !show;
+  const kind = ov ? (ov.type === "text" ? "text" : ov.props.kind === "image" ? "image" : "stamp") : tool === "text" ? "text" : tool === "stamp" ? "placing" : "";
+  const bar = $("propbar");
+  bar.hidden = !api.state.doc || !kind;
+  bar.dataset.kind = kind;
   const src = ov ? ov.props : defaults;
-  $("prop-font").value = src.fontId;
-  $("prop-size").value = String(src.fontSize);
-  $("prop-color").value = src.color;
+  if (kind === "text") {
+    $("prop-font").value = src.fontId;
+    $("prop-size").value = String(src.fontSize);
+  }
+  if (kind === "text" || kind === "stamp") $("prop-color").value = src.color;
   $("btn-delete").disabled = !ov;
   $("btn-undo").disabled = !undoStack.length;
   $("btn-redo").disabled = !redoStack.length;
@@ -322,8 +612,8 @@ function updateBars() {
 }
 
 function applyProp(key, value) {
-  defaults[key] = value;
   const ov = byId(selectedId);
+  if (!ov || ov.type === "text") defaults[key] = value;
   if (!ov) return;
   if (editing && editing.ov === ov) {
     ov.props[key] = value;
@@ -332,6 +622,7 @@ function applyProp(key, value) {
     editing.textarea.focus();
     return;
   }
+  if (ov.type === "stamp" && (ov.props.kind !== "text-frame" || key !== "color")) return;
   mutate(() => {
     ov.props[key] = value;
     measure(ov);
@@ -357,16 +648,31 @@ let drag = null;
 function onPointerDown(e) {
   if (!api.state.doc || e.button !== 0) return;
   if (e.target.closest(".ov-edit")) return;
-  const ovEl = e.target.closest(".ov");
   const pageEl = e.target.closest(".page");
 
+  if (tool === "stamp" && stampSpec) {
+    if (!pageEl) return;
+    e.preventDefault();
+    const i = Number(pageEl.dataset.page);
+    const rect = pageEl.getBoundingClientRect();
+    const z = api.pageZoom(i);
+    placeStampAt(i, (e.clientX - rect.left) / z, (e.clientY - rect.top) / z);
+    return; // 続けて押せるよう、スタンプのままにする (Esc で終了)
+  }
+
+  const ovEl = e.target.closest(".ov");
   if (ovEl) {
     const ov = byId(ovEl.dataset.id);
     if (!ov) return;
     commitEditing();
-    select(ov.id);
     e.preventDefault();
-    drag = { ov, startX: e.clientX, startY: e.clientY, x0: ov.x, y0: ov.y, moved: false, pointerId: e.pointerId };
+    const base = { ov, startX: e.clientX, startY: e.clientY, moved: false, pointerId: e.pointerId };
+    if (e.target.classList.contains("ov-handle")) {
+      drag = { ...base, mode: "resize", w0: ov.w, h0: ov.h };
+    } else {
+      select(ov.id);
+      drag = { ...base, mode: "move", x0: ov.x, y0: ov.y };
+    }
     return;
   }
 
@@ -385,6 +691,7 @@ function onPointerDown(e) {
 }
 
 function onPointerMove(e) {
+  moveGhost(e);
   if (!drag || e.pointerId !== drag.pointerId) return;
   const dx = e.clientX - drag.startX;
   const dy = e.clientY - drag.startY;
@@ -392,14 +699,24 @@ function onPointerMove(e) {
   drag.moved = true;
   const ov = drag.ov;
   const z = api.pageZoom(ov.page);
-  const nx = Math.min(Math.max(0, drag.x0 + dx / z), Math.max(0, api.pageW(ov.page) - ov.w));
-  const ny = Math.min(Math.max(0, drag.y0 + dy / z), Math.max(0, api.pageH(ov.page) - ov.h));
-  drag.nx = nx;
-  drag.ny = ny;
   const el = document.querySelector(`.ov[data-id="${ov.id}"]`);
+  if (drag.mode === "resize") {
+    // 縦横比を保ったまま拡大縮小。ページからはみ出さない範囲に収める。
+    let k = Math.max((drag.w0 + dx / z) / drag.w0, (drag.h0 + dy / z) / drag.h0);
+    k = Math.max(k, STAMP_MIN / Math.min(drag.w0, drag.h0));
+    k = Math.min(k, (api.pageW(ov.page) - ov.x) / drag.w0, (api.pageH(ov.page) - ov.y) / drag.h0);
+    drag.k = k;
+    if (el) {
+      el.style.width = drag.w0 * k * z + "px";
+      el.style.height = drag.h0 * k * z + "px";
+    }
+    return;
+  }
+  drag.nx = Math.min(Math.max(0, drag.x0 + dx / z), Math.max(0, api.pageW(ov.page) - ov.w));
+  drag.ny = Math.min(Math.max(0, drag.y0 + dy / z), Math.max(0, api.pageH(ov.page) - ov.h));
   if (el) {
-    el.style.left = nx * z + "px";
-    el.style.top = ny * z + "px";
+    el.style.left = drag.nx * z + "px";
+    el.style.top = drag.ny * z + "px";
   }
 }
 
@@ -407,7 +724,26 @@ function onPointerUp(e) {
   if (!drag || e.pointerId !== drag.pointerId) return;
   const d = drag;
   drag = null;
-  if (d.moved && (d.nx !== d.x0 || d.ny !== d.y0)) {
+  if (!d.moved) return;
+  if (d.mode === "resize") {
+    if (!d.k || Math.abs(d.k - 1) < 0.001) return refreshAll();
+    mutate(() => {
+      d.ov.w = d.w0 * d.k;
+      d.ov.h = d.h0 * d.k;
+      if (d.ov.props.kind === "text-frame") d.ov.props.fontSize *= d.k;
+    });
+    if (d.ov.props.kind === "image") {
+      // 次に同じ画像を押すときも、この大きさで出す
+      const a = assets.get(d.ov.props.assetId);
+      if (a) {
+        a.lastSize = Math.max(d.ov.w, d.ov.h);
+        const { bitmap, ...rec } = a;
+        idb("assets", "readwrite", (s) => s.put(rec)).catch(() => {});
+      }
+    }
+    return;
+  }
+  if (d.nx !== d.x0 || d.ny !== d.y0) {
     mutate(() => {
       d.ov.x = d.nx;
       d.ov.y = d.ny;
@@ -447,18 +783,31 @@ async function save() {
 
   api.setBusy(true, "保存しています…");
   try {
+    await loadAssets();
     const items = [];
-    const transfer = [];
+    const images = []; // 同じ画像スタンプを何回押しても、PDF に入れる画像は 1 つ
+    const imageIndex = new Map();
     const canvas = document.createElement("canvas");
     for (const ov of overlays) {
-      const scale = Math.min(EXPORT_DPI / 72, EXPORT_MAX_PX / Math.max(ov.w, ov.h));
-      renderToCanvas(canvas, ov, scale);
-      const png = await canvasToPng(canvas);
-      items.push({ page: ov.page, x: ov.x, y: ov.y, w: ov.w, h: ov.h, png });
-      transfer.push(png);
+      let img;
+      if (ov.type === "stamp" && ov.props.kind === "image") {
+        const a = assets.get(ov.props.assetId);
+        if (!a) throw new Error("スタンプ画像が見つかりません(この端末の保管内容が消えた可能性があります)");
+        if (!imageIndex.has(a.id)) {
+          imageIndex.set(a.id, images.length);
+          images.push(await a.blob.arrayBuffer());
+        }
+        img = imageIndex.get(a.id);
+      } else {
+        const scale = Math.min(EXPORT_DPI / 72, EXPORT_MAX_PX / Math.max(ov.w, ov.h));
+        renderToCanvas(canvas, ov, scale);
+        img = images.length;
+        images.push(await canvasToPng(canvas));
+      }
+      items.push({ page: ov.page, x: ov.x, y: ov.y, w: ov.w, h: ov.h, img });
     }
     canvas.width = canvas.height = 0;
-    const r = await api.call("export", { items }, transfer);
+    const r = await api.call("export", { items, images }, images);
     const blob = new Blob([r.bytes], { type: "application/pdf" });
 
     if (handle) {
@@ -501,11 +850,17 @@ export async function docOpened() {
   redoStack = [];
   setTool("select");
   const gen = d.gen;
-  const saved = await loadWork(docKey);
+  let saved = null;
+  try {
+    saved = await idb("work", "readonly", (s) => s.get(docKey));
+    await loadAssets();
+  } catch {
+    saved = null;
+  }
   if (!api.state.doc || api.state.doc.gen !== gen) return;
   if (saved?.overlays?.length) {
     overlays = saved.overlays.filter((o) => o.page < d.pageCount);
-    for (const ov of overlays) measure(ov); // 端末の書体に合わせて大きさを取り直す
+    for (const ov of overlays) measure(ov); // 端末の書体に合わせて文字の大きさを取り直す
     refreshAll();
     api.toast(`前回の書き込み ${overlays.length} 件を復元しました。`);
   }
@@ -523,7 +878,8 @@ export function docClosed() {
   undoStack = [];
   redoStack = [];
   if (api) {
-    document.body.classList.remove("tool-text");
+    setTool("select");
+    closeStampPop();
     $("propbar").hidden = true;
   }
 }
@@ -547,8 +903,48 @@ export function init(a) {
 
   $("btn-text").addEventListener("click", () => {
     commitEditing();
+    closeStampPop();
     setTool(tool === "text" ? "select" : "text");
   });
+  $("btn-stamp").addEventListener("click", () => {
+    commitEditing();
+    if (!$("stamp-pop").hidden) return closeStampPop();
+    if (tool === "stamp") return setTool("select");
+    openStampPop();
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if ($("stamp-pop").hidden) return;
+    if (e.target.closest("#stamp-pop") || e.target.closest("#btn-stamp")) return;
+    closeStampPop();
+  });
+  $("stamp-color").addEventListener("change", (e) => {
+    stampDefaults.color = e.target.value;
+    openStampPop();
+  });
+  $("stamp-frame").addEventListener("change", (e) => {
+    stampDefaults.frame = e.target.value;
+  });
+  $("stamp-custom-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = $("stamp-custom").value.trim();
+    if (!text) return;
+    armStamp(textStampSpec({ fontSize: 20, frame: stampDefaults.frame }, text));
+  });
+  $("stamp-image-btn").addEventListener("click", () => {
+    $("stamp-image-input").value = "";
+    $("stamp-image-input").click();
+  });
+  $("stamp-image-input").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const asset = await registerImage(file, $("stamp-transparent").checked);
+      armStamp(imageStampSpec(asset));
+    } catch (err) {
+      api.toast("この画像は登録できませんでした: " + (err?.message || err));
+    }
+  });
+
   $("btn-undo").addEventListener("click", undo);
   $("btn-redo").addEventListener("click", redo);
   $("btn-save").addEventListener("click", save);
@@ -566,6 +962,7 @@ export function init(a) {
       save();
       return;
     }
+    if (key === "escape" && !$("stamp-pop").hidden) return closeStampPop();
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (mod && key === "z" && !e.shiftKey) {
@@ -578,7 +975,7 @@ export function init(a) {
       e.preventDefault();
       deleteSelected();
     } else if (key === "escape") {
-      if (tool === "text") setTool("select");
+      if (tool !== "select") setTool("select");
       else if (selectedId) select(null);
     } else if (key === "enter" && selectedId) {
       e.preventDefault();
