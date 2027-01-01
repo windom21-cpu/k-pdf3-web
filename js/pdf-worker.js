@@ -685,6 +685,60 @@ const handlers = {
     for (const ch of text) if (ch !== "\n" && gidOf(ch.codePointAt(0)) === 0) missing.add(ch);
     return { available: true, missing: [...missing] };
   },
+  /**
+   * 画像を 1 ページの PDF にする (アプリ版と同じ決まり)。
+   *   - A4。横長の画像は A4 横。縦横比を保って中央に置く。
+   *   - 小さい画像は 150dpi 相当の原寸まで (それ以上は拡大しない)。大きい画像はページに収まるよう縮める。
+   * orient は写真の向きの情報 (EXIF: 3 = 180°、6 = 右 90°、8 = 左 90°)。
+   * JPEG は元のデータのまま入れる (画質は落ちない)。
+   */
+  imageToPdf({ bytes, orient }) {
+    const A4_W = 595.28;
+    const A4_H = 841.89;
+    let image = null;
+    let pdf = null;
+    try {
+      image = new mupdf.Image(new Uint8Array(bytes));
+      let iw = image.getWidth();
+      let ih = image.getHeight();
+      if (!(iw > 0 && ih > 0)) throw new Error("画像の寸法を取得できませんでした");
+      if (orient === 6 || orient === 8) [iw, ih] = [ih, iw];
+      const landscape = iw > ih;
+      const pageW = landscape ? A4_H : A4_W;
+      const pageH = landscape ? A4_W : A4_H;
+      let dw = (iw * 72) / 150;
+      let dh = (ih * 72) / 150;
+      if (dw > pageW || dh > pageH) {
+        const k = Math.min(pageW / iw, pageH / ih);
+        dw = iw * k;
+        dh = ih * k;
+      }
+      const x = (pageW - dw) / 2;
+      const y = (pageH - dh) / 2;
+      let m = [dw, 0, 0, dh, x, y];
+      if (orient === 3) m = [-dw, 0, 0, -dh, x + dw, y + dh];
+      else if (orient === 6) m = [0, -dh, dw, 0, x, y + dh];
+      else if (orient === 8) m = [0, dh, -dw, 0, x + dw, y];
+      pdf = new mupdf.PDFDocument();
+      const ref = pdf.addImage(image);
+      const page = pdf.addPage([0, 0, pageW, pageH], 0, { XObject: { Im0: ref } }, `q ${m.map(num).join(" ")} cm /Im0 Do Q`);
+      pdf.insertPage(-1, page);
+      const buf = pdf.saveToBuffer("compress=yes");
+      try {
+        const out = new Uint8Array(buf.asUint8Array());
+        return { result: { bytes: out }, transfer: [out.buffer] };
+      } finally {
+        buf.destroy();
+      }
+    } finally {
+      try {
+        image?.destroy();
+        pdf?.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+  },
   /** 別の PDF を挿入用に開く。ページは通し番号の末尾に続く。 */
   addSource({ file }) {
     if (!doc) throw new Error("文書が開かれていません");

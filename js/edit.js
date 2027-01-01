@@ -1134,7 +1134,65 @@ function movePagesBy(step) {
   else if (step > 0 && last < d.order.length - 1) movePagesTo(ids, last + 2);
 }
 
-/** 別の PDF のページを、選んでいるページ (なければ表示中のページ) の後ろに挿入する。 */
+const isImageFile = (f) => /^image\//.test(f.type || "") || /\.(jpe?g|png|gif|bmp|tiff?|webp)$/i.test(f.name || "");
+
+/** JPEG の写真の向き (EXIF Orientation)。分からなければ 1 (そのまま)。 */
+function exifOrientation(buf) {
+  try {
+    const v = new DataView(buf);
+    if (v.getUint16(0) !== 0xffd8) return 1;
+    let p = 2;
+    while (p + 4 <= v.byteLength) {
+      const marker = v.getUint16(p);
+      const size = v.getUint16(p + 2);
+      if (marker === 0xffe1 && v.getUint32(p + 4) === 0x45786966) {
+        const t = p + 10; // TIFF ヘッダー
+        const le = v.getUint16(t) === 0x4949;
+        const ifd = t + v.getUint32(t + 4, le);
+        const n = v.getUint16(ifd, le);
+        for (let i = 0; i < n; i++) {
+          const e = ifd + 2 + i * 12;
+          if (v.getUint16(e, le) === 0x0112) return v.getUint16(e + 8, le);
+        }
+        return 1;
+      }
+      if ((marker & 0xff00) !== 0xff00 || marker === 0xffda) break;
+      p += 2 + size;
+    }
+  } catch {
+    /* 読めなければ向きの補正なし */
+  }
+  return 1;
+}
+
+/** 画像ファイルを 1 ページの PDF (File) にする。 */
+async function imageToPdfFile(file) {
+  const name = (file.name || "画像").replace(/\.[^.]+$/, "") + ".pdf";
+  let bytes = await file.arrayBuffer();
+  let r;
+  try {
+    r = await api.call("imageToPdf", { bytes, orient: exifOrientation(bytes) });
+  } catch {
+    // PDF エンジンが読めない形式 (WebP など) は、ブラウザで読んで PNG に直してから渡す
+    let bmp;
+    try {
+      bmp = await createImageBitmap(file);
+    } catch {
+      throw new Error("画像として読み込めませんでした");
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    canvas.getContext("2d").drawImage(bmp, 0, 0);
+    bmp.close?.();
+    bytes = await canvasToPng(canvas);
+    canvas.width = canvas.height = 0;
+    r = await api.call("imageToPdf", { bytes, orient: 1 });
+  }
+  return new File([r.bytes], name, { type: "application/pdf", lastModified: file.lastModified || 0 });
+}
+
+/** 別の PDF や画像を、選んでいるページ (なければ表示中のページ) の後ろに挿入する。画像は A4 の 1 ページにする。 */
 async function insertPdfs(files) {
   const d = api.state.doc;
   if (!d || !files.length) return;
@@ -1145,13 +1203,14 @@ async function insertPdfs(files) {
   const failed = [];
   api.setBusy?.(true, "挿入しています…");
   try {
-    for (const file of files) {
+    for (const picked of files) {
       try {
+        const file = isImageFile(picked) ? await imageToPdfFile(picked) : picked;
         const r = await api.addSource(file);
         sources.push({ name: file.name, file, start: r.start, count: r.count });
         for (let j = 0; j < r.count; j++) added.push({ id: r.start + j, rot: 0 });
       } catch (e) {
-        failed.push(`${file.name}(${e?.message || e})`);
+        failed.push(`${picked.name}(${e?.message || e})`);
       }
       if (api.state.doc !== d) return;
     }
