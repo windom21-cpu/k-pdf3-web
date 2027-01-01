@@ -584,3 +584,7 @@ body:not(.grid-edit) .grid-edit-only { display: none !important; }
 .doc-tab-close { flex: none; width: 24px; height: 24px; margin-right: 4px; border: 0; border-radius: 4px; background: none; color: inherit; font-size: 16px; line-height: 1; cursor: pointer; }
 .doc-tab-close:hover { background: #d3d7de; }
 @media (pointer: coarse) { .doc-tab { height: 40px; } .doc-tab-close { width: 32px; height: 32px; } }
+
+/* ---------- 保存時の情報消去 ---------- */
+#propbar label.secure-toggle { display: flex !important; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; font-size: 13px; color: var(--text); cursor: pointer; }
+#propbar .propbar-hint + label.secure-toggle { padding-left: 12px; }

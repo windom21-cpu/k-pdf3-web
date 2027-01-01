@@ -1388,6 +1388,10 @@ function vectorTextItems(ov, at) {
 
 // ---------------------------------------------------------------- PDF として保存
 
+// 保存時に、作成者などの見た目に出ない情報を消すか。提出物を作るのが主な用途なので、既定は「消す」。
+const SECURE_KEY = "kpdf3web.secure";
+const secureOn = () => localStorage.getItem(SECURE_KEY) !== "0";
+
 const canvasToPng = (canvas) =>
   new Promise((resolve, reject) => {
     canvas.toBlob((blob) => (blob ? resolve(blob.arrayBuffer()) : reject(new Error("画像化に失敗しました"))), "image/png");
@@ -1397,7 +1401,7 @@ async function save(opts) {
   commitEditing();
   const d = api.state.doc;
   if (!d) return;
-  if (!overlays.length && !orderChanged()) {
+  if (!overlays.length && !orderChanged() && !secureOn()) {
     api.toast("書き込みもページの変更もないので、保存する変更はありません。");
     return;
   }
@@ -1420,9 +1424,12 @@ async function save(opts) {
 
   api.setBusy(true, "保存しています…");
   try {
-    const { bytes, redactCount, vectorCount } = await exportPdf(api.getOrder());
+    const { bytes, redactCount, vectorCount, secure } = await exportPdf(api.getOrder());
     const blob = new Blob([bytes], { type: "application/pdf" });
-    const notes = (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : "") + (vectorCount ? `(文字 ${vectorCount} 件は文字のまま埋め込み)` : "");
+    const notes =
+      (redactCount ? `(墨消し ${redactCount} か所の中身を削除済み)` : "") +
+      (vectorCount ? `(文字 ${vectorCount} 件は文字のまま埋め込み)` : "") +
+      (secure ? "(作成者などの情報を消去済み)" : "");
 
     if (handle) {
       const w = await handle.createWritable();
@@ -1512,8 +1519,9 @@ async function exportPdf(order) {
       items.push({ page: at, x: ov.x, y: ov.y, w: ov.w, h: ov.h, img });
     }
     canvas.width = canvas.height = 0;
-    const r = await api.call("export", { items, images, pages: order }, images);
-    return { bytes: r.bytes, redactCount, vectorCount };
+    const secure = secureOn();
+    const r = await api.call("export", { items, images, pages: order, secure }, images);
+    return { bytes: r.bytes, redactCount, vectorCount, secure };
   }
 }
 
@@ -1540,11 +1548,13 @@ export async function splitSave(parts, opts) {
 
   const saved = [];
   let redactTotal = 0;
+  let secured = false;
   try {
     for (let k = 0; k < parts.length; k++) {
       api.setBusy(true, `分割して保存しています… ${k + 1} / ${parts.length}`);
-      const { bytes, redactCount } = await exportPdf(parts[k].order);
+      const { bytes, redactCount, secure } = await exportPdf(parts[k].order);
       redactTotal += redactCount;
+      secured = secure;
       const blob = new Blob([bytes], { type: "application/pdf" });
       let name = parts[k].name;
       if (dir) {
@@ -1563,7 +1573,8 @@ export async function splitSave(parts, opts) {
     }
     api.toast(
       (dir ? `${saved.length} 個の PDF を「${dir.name}」に保存しました。` : `${saved.length} 個の PDF をダウンロードしました。`) +
-        (redactTotal ? `(墨消し ${redactTotal} か所の中身を削除済み)` : ""),
+        (redactTotal ? `(墨消し ${redactTotal} か所の中身を削除済み)` : "") +
+        (secured ? "(作成者などの情報を消去済み)" : ""),
       8000,
     );
   } catch (e) {
@@ -1841,6 +1852,8 @@ export function init(a) {
   });
   initThumbDrag();
   initFontDialog();
+  $("secure-toggle").checked = secureOn();
+  $("secure-toggle").addEventListener("change", (e) => localStorage.setItem(SECURE_KEY, e.target.checked ? "1" : "0"));
 
   $("btn-undo").addEventListener("click", undo);
   $("btn-redo").addEventListener("click", redo);

@@ -413,7 +413,7 @@ const num = (v) => {
  * 削除に失敗した場合は例外にして保存を中止する (塗っただけの PDF は作らない)。
  * 保存時は不要になった中身を捨てて書き出す (古い中身が残らないようにする)。
  */
-function exportWithOverlays(items, images, pages) {
+function exportWithOverlays(items, images, pages, secure) {
   const stream = new mupdf.Stream(new BlobStreamHandle(currentFile));
   const out = mupdf.Document.openDocument(stream, "application/pdf");
   try {
@@ -575,9 +575,24 @@ function exportWithOverlays(items, images, pages) {
     // 3. 削除と並べ替え
     if (reordered) pdf.rearrangePages(pages.map((p) => p.id));
 
+    // 4. 見た目に出ない情報の消去 (アプリ版の「セキュア書き出し」と同じ範囲)。
+    //    - 文書のプロパティ (Info: 作成者・タイトル・作成ソフト・作成日時など)
+    //    - XMP メタデータ (同じ情報の写し)
+    //    - 追記保存で残った古い版の中身 (下の garbage 付きの書き出しで、使われていないものを捨てる)
+    //    しおりとページの内容は変えない。
+    if (secure) {
+      const trailer = pdf.getTrailer();
+      trailer.delete("Info");
+      const root = trailer.get("Root");
+      if (root.isDictionary()) root.delete("Metadata");
+      if (!trailer.get("Info").isNull() || !trailer.get("Root").get("Metadata").isNull()) {
+        throw new Error("文書の情報を消去できませんでした");
+      }
+    }
+
     // 書き足した画像を圧縮する (指定しないと無圧縮のまま入り、数 MB 単位で膨らむ)。
     // 墨消しやページの削除があるときは、消した中身が残らないよう不要なものを捨てて書き出す。
-    const buf = pdf.saveToBuffer(redacted || reordered ? "garbage=yes,compress=yes" : "compress=yes");
+    const buf = pdf.saveToBuffer(redacted || reordered || secure ? "garbage=yes,compress=yes" : "compress=yes");
     try {
       return new Uint8Array(buf.asUint8Array()); // wasm ヒープからコピー
     } finally {
@@ -710,9 +725,9 @@ const handlers = {
     const r = renderPage(page, scale, rotate);
     return { result: { page, scale, width: r.width, height: r.height, pixels: r.pixels }, transfer: [r.pixels.buffer] };
   },
-  export({ items, images, pages }) {
+  export({ items, images, pages, secure }) {
     if (!doc || !currentFile) throw new Error("文書が開かれていません");
-    const bytes = exportWithOverlays(items, images, pages);
+    const bytes = exportWithOverlays(items, images, pages, !!secure);
     return { result: { bytes }, transfer: [bytes.buffer] };
   },
   search({ id, query }) {
