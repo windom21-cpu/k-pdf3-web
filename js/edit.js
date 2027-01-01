@@ -665,7 +665,7 @@ function afterChange() {
 }
 
 function undo() {
-  if (editing || !undoStack.length) return;
+  if (editing || drag || !undoStack.length) return; // ドラッグの途中で戻すと、放したときに履歴が壊れる
   redoStack.push(snapshot());
   restore(undoStack.pop());
   if (!overlays.some((o) => o.id === selectedId)) selectedId = null;
@@ -673,7 +673,7 @@ function undo() {
 }
 
 function redo() {
-  if (editing || !redoStack.length) return;
+  if (editing || drag || !redoStack.length) return;
   undoStack.push(snapshot());
   restore(redoStack.pop());
   if (!overlays.some((o) => o.id === selectedId)) selectedId = null;
@@ -1356,6 +1356,8 @@ function onPointerMove(e) {
     if (drag.end === "tip") o.props.tip = { x: px, y: py };
     else {
       const [a, b] = lineEnds(o);
+      const other = drag.end === "a" ? b : a;
+      if (Math.hypot(px - other[0], py - other[1]) < 3) return; // 点になるまでは縮めない (描くときと同じ下限)
       if (drag.end === "a") setLineEnds(o, [px, py], b);
       else setLineEnds(o, a, [px, py]);
       // 端が入れ替わっても、つかんでいる端を追い続ける
@@ -1441,6 +1443,14 @@ function onPointerUp(e) {
   if (!drag || e.pointerId !== drag.pointerId) return;
   const d = drag;
   drag = null;
+  if (e.type === "pointercancel") {
+    // 操作が途中で打ち切られた: 何も作らず、動かしかけたものは元に戻す
+    d.box?.remove();
+    if (d.mode === "pt") Object.assign(d.ov, JSON.parse(d.before));
+    if (d.mode === "move") Object.assign(d.ov, { x: d.x0, y: d.y0 });
+    refreshAll();
+    return;
+  }
   if (d.mode === "shape-new" || d.mode === "callout-new") {
     d.box.remove();
     if (d.mode === "callout-new") {
@@ -1962,6 +1972,7 @@ const canvasToPng = (canvas) =>
 
 async function save(opts) {
   commitEditing();
+  closePops();
   const d = api.state.doc;
   if (!d) return;
   if (!overlays.length && !orderChanged() && !secureOn()) {
@@ -2033,6 +2044,7 @@ let printCancel = null;
 
 async function printPdf() {
   commitEditing();
+  closePops();
   const d = api.state.doc;
   if (!d) return;
   const sel = api.state.sel;
@@ -2356,11 +2368,22 @@ export function docClosed() {
   selectedId = null;
   undoStack = [];
   redoStack = [];
+  drag?.box?.remove();
+  drag = null;
   if (api) {
     setTool("select");
     closeStampPop();
+    closePops();
     $("propbar").hidden = true;
   }
+}
+
+/** 「図形」と「保存の設定」の小窓を閉じる。 */
+function closePops() {
+  $("shape-pop").hidden = true;
+  $("save-pop").hidden = true;
+  $("btn-save-opt").classList.remove("active");
+  $("btn-save-opt").setAttribute("aria-expanded", "false");
 }
 
 // 「編集」ボタン: 道具の列 (画面の右端) を出し入れする。状態は覚えておく
@@ -2415,7 +2438,9 @@ function initShapePop() {
     if (!pop.hidden && !pop.contains(e.target) && !btn.contains(e.target)) close();
   }, true);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !pop.hidden) close();
+    if (e.key !== "Escape" || pop.hidden) return;
+    close();
+    e.stopPropagation(); // 小窓を閉じるだけにする (使っている道具や選択まで解除しない)
   }, true);
   window.addEventListener("resize", close);
 }
@@ -2443,7 +2468,9 @@ function initSavePop() {
     if (!pop.hidden && !pop.contains(e.target) && !btn.contains(e.target)) close();
   }, true);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !pop.hidden) close();
+    if (e.key !== "Escape" || pop.hidden) return;
+    close();
+    e.stopPropagation(); // 小窓を閉じるだけにする (使っている道具や選択まで解除しない)
   }, true);
   window.addEventListener("resize", close);
 }
@@ -2460,7 +2487,8 @@ export function init(a) {
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
   content.addEventListener("dblclick", (e) => {
-    const ovEl = e.target.closest(".ov");
+    // クリックと同じ当たり判定を使う (四角で囲んだ中の文字を、ダブルクリックで直せるように)
+    const ovEl = ovElAt(e);
     const ov = ovEl && byId(ovEl.dataset.id);
     if (ov) startEditing(ov, false);
   });

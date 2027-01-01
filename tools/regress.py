@@ -244,6 +244,70 @@ def run(c):
     check("(準備) パスワード付きの PDF を作れた", r["srcEnc"] and r["needs"], r)
     check("保存すると、パスワードなしで開ける PDF になる", r["decrypted"] and not r["outEnc"] and not r["againNeeds"] and r["pages"] == 3, r)
 
+    # ---- 図形・吹き出しまわり (2027-01-02 の見直しで直したもの)
+    import shutil
+    shutil.copy(os.path.join(TMP, "sample3.pdf"), os.path.join(TMP, "rev_shape.pdf"))
+    c.go(BASE + "index.html?src=tools/.tmp/rev_shape.pdf&tab=thumbs")
+    c.wait("document.querySelectorAll('.page.rendered').length>0", 40)
+    time.sleep(1)
+    c.ev(WORKER)
+    bx = page_box()
+    P = lambda fx, fy: (bx[0] + bx[2] * fx, bx[1] + bx[2] * 842 / 595 * fy)
+
+    def drag(a, b):
+        mouse("mouseMoved", *a)
+        mouse("mousePressed", *a, button="left", clickCount=1)
+        for i in range(1, 6):
+            mouse("mouseMoved", a[0] + (b[0] - a[0]) * i / 5, a[1] + (b[1] - a[1]) * i / 5, button="left")
+        mouse("mouseReleased", *b, button="left", clickCount=1)
+
+    # 四角で囲んだ中の文字を、ダブルクリックで直せる
+    c.ev("document.getElementById('btn-text').click()")
+    click(*P(0.65, 0.09))
+    time.sleep(0.3)
+    c.call("Input.insertText", text="INSIDE")
+    esc(); esc()
+    c.ev("document.getElementById('btn-shape').click()")
+    c.ev("document.querySelector('.shape-item[data-shape=rect]').click()")
+    time.sleep(0.2)
+    drag(P(0.6, 0.06), P(0.92, 0.125))
+    esc(); esc()
+    q = P(0.66, 0.09)
+    mouse("mouseMoved", *q)
+    for n in (1, 2):
+        mouse("mousePressed", *q, button="left", clickCount=n)
+        mouse("mouseReleased", *q, button="left", clickCount=n)
+    time.sleep(0.3)
+    check("四角で囲んだ中の文字を、ダブルクリックで直せる", c.ev("document.querySelector('.ov-edit')?.value") == "INSIDE", c.ev("document.querySelector('.ov-edit')?.value"))
+    esc(); esc()
+
+    # 小窓を Esc で閉じても、使っている道具は解除されない
+    c.ev("document.getElementById('btn-redact').click()")
+    c.ev("document.getElementById('btn-save-opt').click()")
+    time.sleep(0.2)
+    esc()
+    check("保存の設定の小窓を Esc で閉じても、墨消しの道具はそのまま", c.ev("document.getElementById('save-pop').hidden && document.body.classList.contains('tool-redact')"))
+    esc()
+
+    # 吹き出しの上から墨消しをしたら、保存しても黒が上 (画面と同じ重なり)
+    c.ev("document.getElementById('btn-callout').click()")
+    time.sleep(0.2)
+    drag(P(0.9, 0.3), P(0.78, 0.2))
+    time.sleep(0.3)
+    c.call("Input.insertText", text="CALL")
+    esc(); esc()
+    c.ev("document.getElementById('btn-redact').click()")
+    time.sleep(0.2)
+    drag(P(0.74, 0.17), P(0.95, 0.24))
+    esc(); esc()
+    box = json.loads(c.ev("(()=>{const e=document.querySelector('.ov.callout').getBoundingClientRect(), p=document.querySelector('.page').getBoundingClientRect(); return JSON.stringify([(e.left+e.width/2-p.left)/p.width, (e.top+e.height/2-p.top)/p.height])})()"))
+    save()
+    open_blob("rev_shape_saved.pdf")
+    goto(1)
+    time.sleep(0.8)
+    px = json.loads(c.ev("(()=>{const cv=document.querySelector('.page.rendered canvas'); const d=cv.getContext('2d').getImageData(Math.round(cv.width*%f), Math.round(cv.height*%f), 1, 1).data; return JSON.stringify([d[0],d[1],d[2]])})()" % (box[0], box[1])))
+    check("吹き出しの上から墨消しをすると、保存した PDF でも黒が上に来る", max(px) < 60, px)
+
     problems = c.problems()
     check("ブラウザのエラーが出ていない", not problems, problems[:3])
 

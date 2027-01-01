@@ -714,7 +714,7 @@ body.tool-shape .ov.selected, body.tool-callout .ov.selected { pointer-events: a
 /* 図形は枠の四角ではなく線の近くだけで選べるようにしている (edit.js の hitShape)。四角全体には印を出さない */
 .ov.shape { cursor: default; }
 .ov.shape:hover { outline-color: transparent; }
-.ov.shape.selected { outline: 1px dashed rgba(31, 95, 191, .55); cursor: move; }
+.ov.shape.selected { outline: 1px dashed rgba(31, 95, 191, .55); }
 .ov.callout canvas { position: absolute; pointer-events: none; }
 .ov-edit { z-index: 5; }
 .ov-pt { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; border: 2px solid var(--accent); border-radius: 50%; background: #fff; cursor: crosshair; touch-action: none; z-index: 3; }

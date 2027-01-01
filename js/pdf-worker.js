@@ -585,8 +585,10 @@ function exportWithOverlays(items, images, pages, secure) {
         pageObj.put("Resources", res);
 
         let ops = "Q\n";
-        // 塗り (墨消し) を先に描き、文字やスタンプをその上に載せる
-        for (const it of [...list.filter((i) => i.fill), ...list.filter((i) => !i.fill)]) {
+        // 画面と同じ順 (書き込んだ順) に重ねる。墨消しの塗りも同じ。
+        // 以前は塗りを必ず先に描いていたが、吹き出し・文字の上から墨消しをした場合に、
+        // 画面では黒が上なのに、保存すると吹き出し・文字が黒の上に出てしまっていた
+        for (const it of list) {
           const x = it.x + bounds[0];
           const y = it.y + bounds[1];
           // 単位正方形 (左下原点) を、表示座標の矩形に置く
